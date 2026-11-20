@@ -452,6 +452,7 @@ class Presence:
     status: str = GREY
     can_switch: bool = False        # a clean switch that can be put back exists today (version three)
     why_not: str = ""               # when it cannot be switched from the desk: why, in plain words
+    words: str = ""                 # the cell's few words when "on" / "off" would say the wrong thing ("no bot")
 
 
 # ---- is each service working (version four) ----------------------------------------------------------------
@@ -731,6 +732,7 @@ class AgentView:
     kind: str = ""                                    # its block's kind in the Voice Desk list ("" = not listed)
     setup: Any = None                                 # acd_setup.Setup: the set-up check (only for kind = "hermes")
     call_names: tuple = ()                            # what the voice line answers to (from the Voice Desk list)
+    preview: bool = False                             # a dry run's would-be column (n on an unarmed desk): not saved
 
     @property
     def model_status(self) -> str:
@@ -933,6 +935,7 @@ class GroupView:
     modes: dict = field(default_factory=dict)         # profile -> gridstate.Cell: the gateway's voice mode there
     connected: dict = field(default_factory=dict)     # profile -> its bot connected (True / False), None = not known
     checks: dict = field(default_factory=dict)        # profile -> acd_groups.Check: Telegram's last answer (in memory)
+    preview: bool = False                             # a dry run's would-be row: shown only, never saved
 
 
 def group_views(paths: "Paths", profiles: list[str], platforms: Optional[dict], problems: list[str]) -> tuple:
@@ -948,27 +951,49 @@ def group_views(paths: "Paths", profiles: list[str], platforms: Optional[dict], 
         return ()
     modes_raw: Optional[dict] = None
     if paths.grid is not None:
-        try:
-            got = json.loads(Path(paths.grid.voice_mode_file).read_text(encoding="utf-8-sig"))
-            modes_raw = got if isinstance(got, dict) else {}
-        except FileNotFoundError:
-            modes_raw = {}
-        except (OSError, ValueError):
-            modes_raw = None
+        modes_raw = _voice_modes(paths.grid)
     out = []
     for g in rows:
-        modes, connected = {}, {}
-        for p in profiles:
-            if paths.grid is not None and modes_raw is not None:
-                cell = acd_groups.mode_cell(p, g.id, paths.grid, modes_raw)
-                if cell is not None:
-                    modes[p] = cell
-            if platforms is None:
-                connected[p] = None
-            else:
-                connected[p] = str(_as_dict(platforms.get(f"{p}:telegram")).get("state") or "") == "connected"
+        modes, connected = _group_facts(g.id, profiles, paths.grid, modes_raw, platforms)
         out.append(GroupView(g.id, g.name, g.team, dict(g.marks), modes, connected))
     return tuple(out)
+
+
+def _voice_modes(grid: Any) -> Optional[dict]:
+    """The Hermes gateway's per-chat voice-mode file ({} when there is none yet, None when it cannot be read)."""
+    try:
+        got = json.loads(Path(grid.voice_mode_file).read_text(encoding="utf-8-sig"))
+        return got if isinstance(got, dict) else {}
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError):
+        return None
+
+
+def _group_facts(gid: str, profiles: list, grid: Any, modes_raw: Optional[dict],
+                 platforms: Optional[dict]) -> tuple[dict, dict]:
+    import acd_groups
+    modes, connected = {}, {}
+    for p in profiles:
+        if grid is not None and modes_raw is not None:
+            cell = acd_groups.mode_cell(p, gid, grid, modes_raw)
+            if cell is not None:
+                modes[p] = cell
+        if platforms is None:
+            connected[p] = None
+        else:
+            connected[p] = str(_as_dict(platforms.get(f"{p}:telegram")).get("state") or "") == "connected"
+    return modes, connected
+
+
+def preview_group(gid: str, name: str, marks: dict, profiles: list, grid: Any,
+                  gateway_state: Optional[Path]) -> GroupView:
+    """A dry run's would-be group row, to SHOW its cells (green / red / blank, and what to do) without writing
+    anything: the same facts as a saved row, read the same read-only way, marked preview."""
+    modes_raw = _voice_modes(grid) if grid is not None else None
+    modes, connected = _group_facts(gid, profiles, grid, modes_raw, read_gateway_platforms(gateway_state))
+    return GroupView(gid, name, False, {str(k): bool(v) for k, v in marks.items()}, modes, connected, preview=True)
+
 
 # ---- small readers ---------------------------------------------------------------------------------------
 def hermes_yaml(path: Path) -> Any:
@@ -1205,8 +1230,21 @@ def presence(profile: str, name: str, turns: Optional[list[Turn]], plugin_names:
     else:
         room_why = ""
     switch = not room_why
+    # Kylie 2026-11-19: the team-group row said "on" for Builder while the new group check said "no bot". An agent
+    # with no Telegram bot is never shown as "on" in a Telegram cell: it is not in the group itself (the lead's bot
+    # copies its Team Room lines there, text only). Only the words and the light change; the switch and every
+    # setting stay exactly as they were.
+    no_bot = platforms is not None and not has_bot and t is None
+    no_bot_seen = ("the agents' own status lists no Telegram bot for it" if platforms is not None else
+                   "the agents' own status could not be read, so no bot of its own is known")
+    no_bot_words = "no bot" if platforms is not None else "no bot known"
+    addon_idle = "; its team-room add-on is switched on, but with no bot it has nothing to send through" \
+        if addon_on else ""
     if is_member is None:
-        if addon_on:
+        if addon_on and no_bot:
+            out.append(Presence("tg_group", ON, f"it has no Telegram bot of its own ({no_bot_seen}){addon_idle}",
+                                GREY, why_not=room_why, words=no_bot_words))
+        elif addon_on:
             out.append(Presence("tg_group", ON, "the team-room add-on is switched on for this agent", GREEN,
                                 why_not=room_why))
         else:
@@ -1219,9 +1257,14 @@ def presence(profile: str, name: str, turns: Optional[list[Turn]], plugin_names:
             out.append(Presence("tg_group", ON, "a Team Room member with its own Telegram bot, but the team-room "
                                 "add-on is off for it: the two doors do not agree (its bot may answer the group "
                                 "by itself)", RED, switch, room_why))
-        elif addon_on:
+        elif addon_on and not no_bot:
             out.append(Presence("tg_group", ON, "its Team Room lines are copied into the Telegram group, through its "
                                 f"own bot (the team-room add-on is switched on); {follows}", GREEN, switch, room_why))
+        elif t is None:
+            out.append(Presence("tg_group", ON, f"it has no Telegram bot of its own ({no_bot_seen}), so it is not in "
+                                "the Telegram group itself: its Team Room lines are copied into the group by the "
+                                f"lead's bot, text only{addon_idle}; {follows}", GREY, switch, room_why,
+                                words=no_bot_words))
         else:
             out.append(Presence("tg_group", ON, "its Team Room lines are copied into the Telegram group by the "
                                 f"lead's bot, text only (it has no bot of its own there); {follows}", GREEN, switch,

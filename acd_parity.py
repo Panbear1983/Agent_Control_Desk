@@ -36,7 +36,7 @@ WHO = E.WHO
 
 def _dry(paths: E.EditPaths, what: str, lines: Optional[list] = None, needs: str = "") -> E.Result:
     return E.Result(True, f"DRY RUN, nothing written ({E.why_not_armed(paths)}). This would happen: {what}",
-                    dry=True, lines=list(lines or []), needs=needs)
+                    dry=True, lines=list(lines or []), needs=ahead(needs))
 
 
 def _stamp(now: _dt.datetime) -> str:
@@ -159,6 +159,72 @@ def addable(paths: E.EditPaths) -> list[tuple[str, str]]:
     return [(p, brain.hermes_display_name(p)) for p in gridedit.addable_profiles(cfg, paths.voice.profiles)]
 
 
+@dataclass(frozen=True)
+class Offer:
+    """One Hermes profile n can offer. on_desk: it already has a column on the desk (every profile folder is a
+    column by itself), so only its entry in the Voice Desk list is missing; n then adds just that entry."""
+    profile: str
+    name: str
+    on_desk: bool
+
+
+def offers(paths: E.EditPaths, on_desk: Optional[set] = None) -> tuple[list[Offer], list[str]]:
+    """(what n offers, the profiles it leaves out because the desk's rules say they are not agents).
+
+    Kylie 2026-11-19: n listed Builder as a NEW agent although Builder already had a column. A profile that is a
+    column with no Voice Desk list entry is offered as exactly that (add only its entry); a profile the rules
+    hide is not offered at all (an entry would not give it a column). on_desk: the profiles that are columns on
+    the screen now (None = the desk's own rule: every profile folder the rules file does not hide)."""
+    try:
+        rules = D.load_rules(paths.rules)
+    except (OSError, ValueError):
+        rules = {}
+    hidden = set(rules.get("ignore", ()))
+    if on_desk is None:
+        on_desk = set(D.discover_profiles(paths.profiles, rules))
+    out, left_out = [], []
+    for prof, name in addable(paths):
+        if prof in hidden:
+            left_out.append(prof)
+            continue
+        out.append(Offer(prof, name, prof in on_desk))
+    return out, left_out
+
+
+def offer_label(o: Offer) -> str:
+    if o.on_desk:
+        return (f"{o.name}: already has a column on the desk; add only its entry in the Voice Desk list (what it "
+                "answers to, its voice)")
+    return f"{o.name}: the Hermes agent \"{o.profile}\" on this Mac, new: no column on the desk yet"
+
+
+def preview_agent(paths: E.EditPaths, profile: str, display: str, names: str, voice: Optional[str], *,
+                  loader: Optional[Callable] = None, windows: Any = None, shortcuts: Optional[Path] = None) -> dict:
+    """What a Hermes profile's column would show with its new Voice Desk list entry, for a dry run to SHOW it
+    without writing anything: the AgentView fields that change (name, kind, voice, call names, the set-up check).
+    Only reads: the list as it is plus the would-be block, parsed in memory, and the profile's own files."""
+    import tomllib
+    import acd_setup
+    key = gridedit.key_for(profile)
+    text = Path(paths.voice.toml).read_text(encoding="utf-8")
+    block = gridedit.new_block(key, display, gridedit.parse_names(names, display), voice or None, profile=profile)
+    cfg = tomllib.loads(text.rstrip("\n") + "\n" + block)
+    folder = Path(paths.profiles) / profile
+    try:
+        yaml_cfg = (loader or D.hermes_yaml)(folder / "config.yaml")
+    except Exception as exc:                            # noqa: BLE001  a look must never take the desk down
+        yaml_cfg = exc
+    if windows is None:
+        windows = acd_setup.open_windows(paths.herdr)
+    found = acd_setup.hermes_setup(profile, display, yaml_cfg, paths.profiles,
+                                   platforms=D.read_gateway_platforms(paths.gateway_state),
+                                   members=D.read_members(paths.members) if paths.members else None,
+                                   windows=windows, shortcuts=shortcuts)
+    listed = next(a for a in A.agents(cfg) if a.key == key)
+    return {"name": display, "kind": gridedit.kind_for(profile), "voice_key": key, "voice": D.voice_for(profile, cfg),
+            "setup": found, "call_names": tuple(listed.names)}
+
+
 def draft_agent(display: str, profile: Optional[str]) -> A.Agent:
     """The agent as it will be, for the voice pick-list, before anything is written."""
     return gridedit.draft(gridedit.key_for(profile or display), display, profile=profile)
@@ -201,6 +267,11 @@ def _record(paths: E.EditPaths, res: voiceedit.Result, now: _dt.datetime, did: s
 
 NEEDS_AGENT = ("Only the Voice Desk list changed. The voice line answers to a new name, or stops answering to a "
                "removed one, after the listener's next restart. No agent's own files were touched.")
+# The same, said before Y (Kylie 2026-11-19: the box after n said "changed ... were touched" before anything was
+# done). A confirm box and a dry run's result speak in the future; only a real result says what was done.
+NEEDS_AGENT_AHEAD = ("Only the Voice Desk list will change. The voice line will answer to a new name, or stop "
+                     "answering to a removed one, after the listener's next restart. No agent's own files will be "
+                     "touched.")
 
 
 def setup_report(paths: E.EditPaths, profile: str, display: str, *, loader: Optional[Callable] = None,
@@ -264,9 +335,9 @@ def removal_plan(paths: E.EditPaths, key: str) -> Removal:
     text = Path(paths.voice.toml).read_text(encoding="utf-8")
     agent = voiceedit._find_agent(A.load(paths.voice.toml), key)
     block = gridedit.block_text(text, key) or ""
-    stays = ((f"Its Hermes profile {agent.profile}, its settings, its chats and its Telegram bot all stay. "
-              if agent.profile else "Every other file stays. ")
-             + "Only these lines of the Voice Desk list go, and a copy of the list is kept first.")
+    stays = ((f"Its Hermes profile {agent.profile}, its settings, its chats and its Telegram bot will all stay. "
+              if agent.profile else "Every other file will stay. ")
+             + "Only these lines of the Voice Desk list will go, and a copy of the list will be kept first.")
     return Removal(key, agent.display, tuple(ln for ln in block.splitlines() if ln.strip()), stays)
 
 
@@ -315,6 +386,18 @@ NEEDS_HERE = ("Only the Voice Desk list changed. It is a mark the desk shows: it
               "restarts nothing, and no agent's own files were touched.")
 NEEDS_PHRASE = ("Stored and shown only: it does not rename a Siri shortcut or change the wake words yet. Only the "
                 "Voice Desk list changed, and nothing is restarted.")
+NEEDS_HERE_AHEAD = ("Only the Voice Desk list will change. It is a mark the desk shows: it will switch nothing on or "
+                    "off, restart nothing, and no agent's own files will be touched.")
+NEEDS_PHRASE_AHEAD = ("Stored and shown only: it will not rename a Siri shortcut or change the wake words yet. Only "
+                      "the Voice Desk list will change, and nothing will be restarted.")
+AHEAD = {NEEDS_AGENT: NEEDS_AGENT_AHEAD, NEEDS_HERE: NEEDS_HERE_AHEAD, NEEDS_PHRASE: NEEDS_PHRASE_AHEAD}
+
+
+def ahead(needs: str) -> str:
+    """A "what it takes" sentence as it is said BEFORE the change (a confirm box, a dry run): future tense."""
+    return AHEAD.get(needs, needs)
+
+
 PHRASE_HINT = {
     "terminal": "What starts it in its window, for example the command name.",
     "tg_dm": "The bot Peter writes to, for example @JarvisBot.",

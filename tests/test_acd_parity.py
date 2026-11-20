@@ -596,7 +596,7 @@ class OnTheScreen(unittest.IsolatedAsyncioTestCase):
             await pilot.press("enter")
             await pilot.pause()
             words = body(app)
-            self.assertIn("Add Simba?", words)
+            self.assertIn("Add Simba's entry to the Voice Desk list?", words)    # Simba is a column already
             self.assertIn("answers to      simba", words)
             self.assertIn("the Hermes agent simba", words)
             self.assertIn("DRY RUN", words)

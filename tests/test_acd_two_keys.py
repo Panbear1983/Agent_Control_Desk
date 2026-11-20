@@ -52,7 +52,7 @@ class TheWriters(unittest.TestCase):
         r = P.set_phrase(w.edit, "kylie", "mic", "hey Kylie", now=WHEN)
         self.assertTrue(r.ok and r.dry, r.message)
         self.assertIn("hey Kylie", "\n".join(r.lines))
-        self.assertIn("does not rename a Siri shortcut", r.needs)
+        self.assertIn("will not rename a Siri shortcut", r.needs)      # a dry run says what WOULD happen
         self.assertEqual(F.tree_hashes(w.root), before)
 
     def test_armed_not_here_is_written_with_a_copy_and_u_puts_it_back_exactly(self):
@@ -171,7 +171,7 @@ class OnTheScreen(unittest.IsolatedAsyncioTestCase):
             confirm = " ".join(menu(app, "confirm").split())
             self.assertIn("DRY RUN", confirm)
             self.assertIn("Kylie is marked not here at iPhone (Siri) in the Voice Desk list.", confirm)
-            self.assertIn("switches nothing on or off", confirm)
+            self.assertIn("will switch nothing on or off", confirm)       # said before Y: future tense
             await pilot.press("enter")
             await settle(app, pilot)
             self.assertTrue(app.last_results[0].dry)
@@ -219,7 +219,7 @@ class OnTheScreen(unittest.IsolatedAsyncioTestCase):
             self.assertIsInstance(app.screen, acd.AskPopup)        # straight to the line: no "written now" yet
             note = " ".join(str(app.screen.query_one("#box-note").render()).split())
             self.assertIn("Leave it empty to go back to today's: hello Kylie.", note)
-            self.assertIn("does not rename a Siri shortcut or change the wake words yet", note)
+            self.assertIn("will not rename a Siri shortcut or change the wake words yet", note)
             app.screen.query_one("#box-input", Input).value = "hey Kylie"
             await pilot.press("enter")
             await pilot.pause()

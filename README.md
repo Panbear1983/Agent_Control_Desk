@@ -75,15 +75,27 @@ read the whole team at a glance, and Enter on a cell opens a small menu of the c
   shared Team Room, the microphone), and who it may talk to.
 - **Safe to press.** Out of the box every change is a dry run: shown in full, nothing written. Real changes need
   two switches on. Each one is backed up first, written, read back through the agent's own tools, restored
-  automatically if the read-back disagrees, and kept in a history you can undo.
+  automatically if the read-back disagrees, and kept in a history you can undo. A confirm box says what *will*
+  happen; only the result says what was done. <kbd>u</kbd> on a dry-run desk says "dry run: nothing will change",
+  and it is proved to write nothing (every kind of undo, under a tripwire on every way to write a file).
+- **A dry run shows the would-be row or column.** After <kbd>n</kbd> or <kbd>g</kbd> on a desk that is not armed,
+  the new column or group row appears on the table, marked "dry run, not saved", with its real lights (green,
+  red with what to do, blank), so the colours can be seen without writing anything. It stays until the desk is
+  closed; Enter on it can take it off the screen.
 - **It never restarts anything on its own.** When a change needs an agent restarted, the desk says so and waits.
 - **It tells you when the settings lie.** If something else changed a setting, or an agent has quietly been
   answering on a backup, the cell turns red or a banner appears.
-- **A new agent arrives filled in.** <kbd>n</kbd> adds a Hermes profile by the name it was created with. Its block
+- **A new agent arrives filled in.** <kbd>n</kbd> adds a Hermes profile by the name it was created with. Every
+  profile folder is a column by itself, so a profile that already has a column but no entry in `agents.toml` is
+  offered as exactly that ("already has a column; add only its entry"); profiles the rules file hides are not
+  offered. Its block
   in `agents.toml` says `kind = "hermes"` (another terminal assistant gets `kind = "cli"`), and the desk then reads
   that profile's own files, read-only, to fill its column: model, thinking effort, sign-in, backups, Telegram bot
   (is a token there, is the bot connected), terminal window, Team Room, Siri shortcut. Anything missing is red,
   "not set up", with the reason. No token value is ever shown or kept, and no Telegram call is made.
+- **An agent with no bot is never "on" in Telegram.** It shows "no bot" in the Telegram team group row
+  as in the group rows (its Team Room lines still reach the group as text, through the lead's bot; the switch is
+  unchanged).
 - **Telegram groups get a row each.** <kbd>g</kbd> adds a group row by hand: its name and its ID, typed once
   (groups the agents' logs have seen are offered, never added by themselves). The desk then asks Telegram, with
   each agent's own bot and `getChatMember` only, whether that bot is in the group: green it is and the gateway has

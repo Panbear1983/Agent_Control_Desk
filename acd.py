@@ -643,7 +643,7 @@ def agent_cell(row: Row, v: D.AgentView, speed_why: Optional[dict] = None, now: 
         if p is None:
             return Cell(D.GREY, "unknown", fixed=FACT)
         label = PLACE_ROW["terminal"] if place == "terminal" else D.PLACE_NAME.get(place, place)
-        detail = [f"{label}: {state_word(p)}: {p.evidence}."]
+        detail = [f"{label}: {p.words or state_word(p)}: {p.evidence}."]
         if place in NOT_THE_VOICE_SWITCH:
             detail.insert(0, NOT_THE_VOICE_SWITCH[place].format(name=name))
         got = setup_piece(v, PRESENCE_PIECE.get(place, ""), missing_only=False)
@@ -656,6 +656,8 @@ def agent_cell(row: Row, v: D.AgentView, speed_why: Optional[dict] = None, now: 
             first = detail[:1] if place in NOT_THE_VOICE_SWITCH else []
             detail = first + [piece_sentence(got)] + detail[len(first):]
             words, status = got.words, got.status
+        elif p.words:                           # "no bot": an agent with no Telegram bot is never "on" there
+            words, status = p.words, p.status
         elif p.state == D.ON:
             words = "in" + (", leads it" if v.room_lead else "") if place == "team_room" else "on"
             status = p.status
@@ -841,7 +843,20 @@ def group_key(gid: str) -> str:
 
 
 def group_label(g: D.GroupView) -> str:
-    return f"Telegram group: {g.name}" + (" (Team Room)" if g.team else "")
+    return f"Telegram group: {g.name}" + (" (Team Room)" if g.team else "") + (f" ({PREVIEW})" if g.preview else "")
+
+
+# Kylie 2026-11-19: on a desk that is not armed, n and g wrote nothing and SHOWED nothing, so the colours of a new
+# row or column could only be seen by writing real settings. A dry run now shows the would-be row or column on the
+# table, marked so, and writes nothing; it stays until the desk is closed (or Enter on it takes it off the screen).
+PREVIEW = "dry run, not saved"
+PREVIEW_ROW = (f"{PREVIEW.capitalize()}: this row is only shown, so its lights can be seen; nothing was written, the "
+               "desk's group list does not have it")
+PREVIEW_COLUMN = (f"{PREVIEW.capitalize()}: this column shows what the new Voice Desk list entry would give it; "
+                  "nothing was written, the list does not have the entry")
+PREVIEW_LOCKED = ("Dry run, not saved: this is only a picture of what the change would give, so nothing can be "
+                  "changed in it. Arm the desk and do it again to really save it.")
+UNDO_DRY = "DRY RUN: nothing will change."               # u on a desk that is not armed says this before Y
 
 
 def group_of(snap: Optional[D.Snapshot], gid: str) -> Optional[D.GroupView]:
@@ -891,9 +906,10 @@ def group_cell(g: D.GroupView, col: Any) -> Cell:
     setting = group_key(g.id)
     where = f"the Telegram group \"{g.name}\""
     if not g.marks.get(v.profile):
-        return Cell(None, "", [f"{name} is marked not in {where}: a mark on the desk only (nothing in Telegram "
-                               "changes)", "Enter marks it in this group; the desk then asks Telegram whether its "
-                               "bot is there"], setting=setting)
+        return Cell(None, "", ([PREVIEW_ROW] if g.preview else [])
+                    + [f"{name} is marked not in {where}: a mark on the desk only (nothing in Telegram "
+                       "changes)", "Enter marks it in this group; the desk then asks Telegram whether its "
+                       "bot is there"], setting=setting)
     mode, mode_said, _can, _why = group_mode(g, v)
     chk = g.checks.get(v.profile)
     conn = g.connected.get(v.profile)
@@ -918,6 +934,8 @@ def group_cell(g: D.GroupView, col: Any) -> Cell:
     if chk is not None and chk.at and chk.state != TG.NO_TELEGRAM:
         detail.append(f"Asked Telegram {when(chk.at)}")
     detail.append("The light is only about the bot being in the group; the voice mode is separate")
+    if g.preview:
+        detail.insert(0, PREVIEW_ROW)
     return Cell(status, words + (MODE_SPLIT + mode if mode else ""), detail, setting=setting, short=words)
 
 
@@ -932,6 +950,8 @@ def cell_of(row: Row, col: Any, speed_why: Optional[dict] = None, room_note: str
     cell = agent_cell(row, col, speed_why, now) if is_agent(col) else other_cell(row, col)
     if room_note and row.key == "presence:team_room" and not cell.blank:
         cell.detail.append(f"{ROOM_HEADING}: {room_note}")
+    if getattr(col, "preview", False) and not cell.blank:
+        cell.detail.insert(0, PREVIEW_COLUMN)
     return cell
 
 
@@ -1004,6 +1024,10 @@ def strip_text(row: Row, col: Any, cell: Cell, width: int = 120, armed: bool = F
                  style=f"bold {COLOUR[D.BLUE]}")
         if row.key.startswith(GROUP_ROW) and row.group is not None:
             g = row.group
+            if g.preview:
+                t.append(f"the would-be row of the Telegram group {g.id}. {PREVIEW_ROW}. Enter: check every marked "
+                         "agent's bot again, or take this picture off the screen.")
+                return t
             t.append(f"the hand-added Telegram group {g.id}" + (", the Team Room's own group" if g.team else "")
                      + ". Enter: check every agent's bot again, mark it as the Team Room's group, or take the row off "
                        "the desk (no bot leaves the group).")
@@ -1340,7 +1364,7 @@ class CellMenu(ModalScreen[Optional[str]]):
             parts = textwrap.wrap(s, wrap) or [""]
             body += [Text(("  " if i == 0 else "    ") + part) for i, part in enumerate(parts)]
         if self.spec.needs:
-            body += [Text("  " + part, style=DIM) for part in textwrap.wrap(self.spec.needs, wrap)]
+            body += [Text("  " + part, style=DIM) for part in textwrap.wrap(P.ahead(self.spec.needs), wrap)]
         self.query_one("#menu-status", Static).update("")
         self.query_one("#menu-confirm", Static).update(join(body))
         lst = self.query_one("#menu-list", OptionList)
@@ -1968,7 +1992,8 @@ class TableScreen(Screen):
         keep_col = table.cursor_coordinate.column if table.row_count else 1
         keep_scroll = (table.scroll_x, table.scroll_y)
         names = self.names_width(table, width, len(cols))
-        shape = (tuple(r.key for r in rows), tuple(col_id(c) for c in cols), width, names)
+        shape = (tuple(r.key for r in rows), tuple((col_id(c), getattr(c, "preview", False)) for c in cols), width,
+                 names)
         self.rows, self.cols = rows, cols
         self.cells = {(r.key, col_id(c)): cell_of(r, c, app.speed_why, snap.room_note, snap.read_at)
                       for r in rows for c in cols}
@@ -1978,7 +2003,11 @@ class TableScreen(Screen):
             table.add_column(Text("\nSetting", style=DIM), key="setting", width=names)
             for c in cols:
                 head = Text(c.name, style="bold")
-                head.append("\n" + (getattr(c, "role", "") or ("called by name" if not is_agent(c) else "")), style=DIM)
+                if getattr(c, "preview", False):
+                    head.append("\n" + PREVIEW, style=COLOUR[D.YELLOW])
+                else:
+                    head.append("\n" + (getattr(c, "role", "") or ("called by name" if not is_agent(c) else "")),
+                                style=DIM)
                 table.add_column(head, key=col_id(c), width=width)
             self.shape = shape
         else:
@@ -2164,6 +2193,10 @@ class Desk(App):
         self.telegram = telegram if telegram is not None else (TG.telegram_ask if collector is None else None)
         self.group_checks: dict = {}                             # (group ID, profile) -> acd_groups.Check, in memory
         self.groups_asked = False                                # the one look at the start has been made
+        # a dry run's would-be rows and columns, shown on the table and never saved (Kylie 2026-11-19)
+        self.preview_groups: dict = {}                           # group ID -> D.GroupView (preview=True)
+        self.preview_agents: dict = {}                           # profile -> the AgentView fields its entry would give
+        self.raw_snapshot: Optional[D.Snapshot] = None           # the newest read, before the overlays
         self.listener_now: Optional[P.ListenerView] = None
         self.synth, self.probe = synth, probe                    # tests pass a fake voice maker
         self.runner = runner                                     # tests pass a fake Team Room command
@@ -2176,8 +2209,10 @@ class Desk(App):
         self.last_results: list[E.Result] = []
         self.speed_why: dict = {}                                # Voice Desk key -> why its speed cannot be changed
         self.speed_stamp: Optional[int] = None
+        self.desk_paths: Optional[D.Paths] = None                # what the real desk reads (None on a test desk)
         if collector is None:
             paths = D.Paths.default()
+            self.desk_paths = paths
             reader = D.LogReader(paths.profiles)                 # ONE reader, kept for the life of the desk
             edit_paths = self.edit
             if self.usage is None and os.environ.get("ACD_USAGE", "on") != "off":
@@ -2294,6 +2329,8 @@ class Desk(App):
                                                                          "showing the last good one"))
 
     def apply_snapshot(self, snap: D.Snapshot) -> None:
+        self.raw_snapshot = snap                         # the files as read; the overlay below is laid on again
+        real_groups = bool(snap.groups)
         snap = self.with_checks(snap)
         self.snapshot = snap
         for screen in self.screen_stack:
@@ -2301,17 +2338,32 @@ class Desk(App):
                 screen.show(snap)
         if self.usage is not None and self.autostart and self.usage.due(self.usage_services()):
             self.read_usage_in_background()
-        if self.autostart and not self.groups_asked and snap.groups and self.telegram is not None:
+        if self.autostart and not self.groups_asked and real_groups and self.telegram is not None:
             self.groups_asked = True                     # ONE look at the start; after that only c and Enter ask
             self.check_groups_in_background()
 
     # -- the Telegram group rows: Telegram's answers are kept in memory and laid on every fresh read -----------------
     def with_checks(self, snap: Optional[D.Snapshot]) -> Optional[D.Snapshot]:
-        if snap is None or not snap.groups:
+        """Lay on every fresh read what the desk keeps in memory: Telegram's answers, and a dry run's would-be
+        rows and columns (shown, never saved). A would-be thing the real files now have is dropped."""
+        if snap is None:
+            return snap
+        real = {g.id for g in snap.groups}
+        for gid in [gid for gid in self.preview_groups if gid in real]:
+            self.preview_groups.pop(gid, None)
+        agents = snap.agents
+        if self.preview_agents:
+            listed = {v.profile for v in agents if v.voice_key}
+            for profile in [p for p in self.preview_agents if p in listed]:
+                self.preview_agents.pop(profile, None)
+            agents = tuple(dataclasses.replace(v, **self.preview_agents[v.profile], preview=True)
+                           if v.profile in self.preview_agents else v for v in agents)
+        groups = tuple(snap.groups) + tuple(self.preview_groups.values())
+        if not groups and agents is snap.agents:
             return snap
         rows = tuple(dataclasses.replace(g, checks={p: c for (gid, p), c in self.group_checks.items() if gid == g.id})
-                     for g in snap.groups)
-        return dataclasses.replace(snap, groups=rows)
+                     for g in groups)
+        return dataclasses.replace(snap, groups=rows, agents=agents)
 
     def check_groups(self, gids: Optional[list] = None, profiles: Optional[list] = None) -> list[str]:
         """Ask Telegram about each agent marked in each group (or only these agents), with each agent's own bot.
@@ -2349,8 +2401,8 @@ class Desk(App):
         self.call_from_thread(self.redraw_checks)
 
     def redraw_checks(self) -> None:
-        if self.snapshot is not None:
-            self.apply_snapshot(self.snapshot)
+        if self.raw_snapshot is not None:
+            self.apply_snapshot(self.raw_snapshot)
 
     def action_check_again(self) -> None:
         """c: read every file again now, and ask Telegram again about the group rows."""
@@ -2414,6 +2466,11 @@ class Desk(App):
         return None
 
     def open_cell(self, row: Row, col: Any, cell: Cell, anchor: Optional[tuple[int, int]] = None) -> None:
+        if getattr(col, "preview", False) or (row.group is not None and row.group.preview):
+            spec = self.spec_preview(row, col)
+            self.push_screen(CellMenu(spec, anchor, dry=not self.is_armed),
+                             lambda token: self.run_jobs(spec.jobs(token)) if token is not None else None)
+            return
         spec = self.spec_for(col, cell.setting)
         if spec is None:
             return
@@ -2507,7 +2564,7 @@ class Desk(App):
         was = (have + ("" if stored else " (today's, none stored)")) if have else "none"
         note = (P.PHRASE_HINT.get(place, "") + " "
                 + (f"Leave it empty to go back to today's: {default}. " if default else "Leave it empty for none. ")
-                + P.NEEDS_PHRASE)
+                + P.ahead(P.NEEDS_PHRASE))
 
         def answered(text: Optional[str]) -> None:
             if text is None:
@@ -2521,8 +2578,8 @@ class Desk(App):
                 self.push_screen(NoticePopup(title, Text("That is what it is now, so there is nothing to change.")))
                 return
             new = text or (f"today's ({default})" if default else "none")
-            body = [Text(f"  now    {was}"), Text(f"  new    {new}"), Text(""), Text(P.NEEDS_PHRASE, style=DIM),
-                    Text(""), self.dry_line()]
+            body = [Text(f"  now    {was}"), Text(f"  new    {new}"), Text(""),
+                    Text(P.ahead(P.NEEDS_PHRASE), style=DIM), Text(""), self.dry_line()]
             self.push_screen(NoticePopup(f"Store this phrase for {col.name} at {name}?", join(body),
                                          ask="yes, store it"),
                              lambda yes: self.run_jobs([lambda: P.set_phrase(edit, key, place, text)]) if yes else None)
@@ -2767,7 +2824,8 @@ class Desk(App):
         if screen is None:
             return
         if row.key.startswith(GROUP_ROW):                # a Telegram group row's name: the row's own menu
-            spec = self.spec_group_row(row.key[len(GROUP_ROW):])
+            spec = (self.spec_preview(row, None) if row.group is not None and row.group.preview
+                    else self.spec_group_row(row.key[len(GROUP_ROW):]))
             self.push_screen(CellMenu(spec, anchor, dry=not self.is_armed),
                              lambda token: self.run_jobs(spec.jobs(token)) if token is not None else None)
             return
@@ -2776,6 +2834,9 @@ class Desk(App):
         for col in screen.cols:
             cell = screen.cells.get((row.key, col_id(col)))
             if cell is None or cell.blank:
+                continue
+            if getattr(col, "preview", False):            # a dry run's picture: never changed, row-wide or not
+                skipped.append((col.name, PREVIEW))
                 continue
             same = (cell.setting == row.key or (row.key == "rung:main" and cell.setting == "model")
                     or (row.key.startswith("presence:") and cell.setting == "team_room"))
@@ -2907,6 +2968,51 @@ class Desk(App):
                 "Marks are the desk's own; nothing here adds a bot to a group or takes one out.")
         return Spec(title, options, describe, jobs, note=note, needs=TG.NEEDS_MODE if inside else TG.NEEDS)
 
+    def spec_preview(self, row: Row, col: Any) -> Spec:
+        """Enter on a dry run's would-be row or column: nothing in it can be changed (it is only a picture). It can
+        be asked about again (a group row: Telegram, read-only) or taken off the screen; neither writes anything."""
+        g = row.group if row.group is not None and row.group.preview else None
+        gid, gname = (g.id, g.name) if g is not None else ("", "")
+        if g is not None:
+            title, what = f"Telegram group \"{gname}\" ({PREVIEW})", f"the would-be row \"{gname}\""
+        else:
+            title, what = f"{col.name} ({PREVIEW})", f"{col.name}'s would-be column"
+        options = []
+        if g is not None and self.telegram is not None:
+            options.append(Opt("check", "check every marked agent's bot again now (asks Telegram; changes nothing)"))
+        options.append(Opt("forget", "take this picture off the screen (nothing was saved, so nothing changes)"))
+
+        def describe(tok: str) -> list[str]:
+            if tok == "check":
+                return [f"The desk will ask Telegram about every agent marked in \"{gname}\", each with its own bot "
+                        "(getChatMember). Nothing will be changed or written."]
+            return [f"{what[0].upper() + what[1:]} will go from the screen. Nothing will be written: it was never "
+                    "saved."]
+
+        def jobs(tok: str) -> list:
+            if tok == "check" and gid:
+                return [lambda: self.check_job([gid])]
+            if tok == "forget":
+                key = ("group", gid) if gid else ("agent", col.profile)
+                return [lambda: self.forget_preview(*key)]
+            return []
+
+        return Spec(title, options, describe, jobs, note=PREVIEW_LOCKED)
+
+    def forget_preview(self, kind: str, key: str) -> E.Result:
+        """Take a dry run's picture off the screen. In memory only: nothing is written."""
+        def drop() -> None:
+            (self.preview_groups if kind == "group" else self.preview_agents).pop(key, None)
+        self.call_from_thread(drop)
+        return E.Result(True, "The dry-run picture is off the screen. Nothing was written: it was never saved.",
+                        dry=True)
+
+    def keep_preview(self, kind: str, key: str, value: Any) -> None:
+        """Keep a dry run's would-be row or column on the table (from a job's thread; in memory only)."""
+        def put() -> None:
+            (self.preview_groups if kind == "group" else self.preview_agents)[key] = value
+        self.call_from_thread(put)
+
     def spec_group_row(self, gid: str) -> Spec:
         """Enter on a group row's name: ask Telegram again for everyone, mark it as the Team Room's group (or not), or
         take the row off the desk."""
@@ -3028,16 +3134,27 @@ class Desk(App):
         lines = [f"{names.get(p, p)}: {c.words} ({c.why})" for p, c in got.items()]
         n = len(found)
         note = ("What Telegram said, bot by bot:\n" + "\n".join("  " + ln for ln in lines) + "\n\n"
-                + ("ARMED: the row is written (backup, read back, u undoes it)." if self.is_armed else
-                   f"DRY RUN ({E.why_not_armed(edit)}): the desk only shows what would be written."))
+                + ("ARMED: the row will be written (backup, read back, u undoes it)." if self.is_armed else
+                   f"DRY RUN ({E.why_not_armed(edit)}): nothing will be written. The row will be shown on the table, "
+                   f"marked \"{PREVIEW}\", so its lights can be seen."))
         rows = [("found", f"add it: the {n} agent{'s' if n != 1 else ''} found in it marked in, the others blank"),
                 ("all", "add it with every agent marked in: anyone not in it shows red with what to do")]
+        profiles = list(got)
 
         def picked(tok: Optional[str]) -> None:
             if not tok:
                 return
             marks = {p: (tok == "all" or p in found) for p in got}
-            self.run_jobs([lambda: TG.add_group(edit, gid, name, marks, names=names)])
+
+            def add() -> E.Result:
+                res = TG.add_group(edit, gid, name, marks, names=names)
+                if res.ok and res.dry:                   # a dry run SHOWS the would-be row; it writes nothing
+                    self.keep_preview("group", gid, D.preview_group(gid, name, marks, profiles, edit.grid,
+                                                                    edit.gateway_state))
+                    res = dataclasses.replace(res, message=res.message + f" The row is on the table, marked "
+                                              f"\"{PREVIEW}\", until the desk closes.")
+                return res
+            self.run_jobs([add])
 
         self.push_screen(PickPopup(f"Add the group row \"{name}\" ({gid})?", rows, note=note), picked)
 
@@ -3384,7 +3501,7 @@ class Desk(App):
         edit = self.edit
         v = self.chosen()
         rows: list[tuple[str, str]] = []
-        if v is not None and v.voice_key:
+        if v is not None and v.voice_key and not getattr(v, "preview", False):
             rows.append((v.voice_key, f"only {v.name}"))
         rows.append(("*", "everyone in the Voice Desk list"))
 
@@ -3412,14 +3529,29 @@ class Desk(App):
                          picked)
 
     def action_add_agent(self) -> None:
-        """n: a new agent in the Voice Desk list: which one, its name, what it answers to, its voice, then one
-        confirm line that says exactly what is added."""
+        """n: an agent's entry in the Voice Desk list: which one, its name, what it answers to, its voice, then one
+        confirm line that says exactly what will be added. A Hermes profile that already has a column on the desk
+        is offered as exactly that: only its entry is added (Kylie 2026-11-19: Builder was offered as NEW)."""
         edit = self.edit
-        rows = [(prof, f"{name}: the Hermes agent \"{prof}\" on this Mac") for prof, name in P.addable(edit)]
+        snap = self.raw_snapshot or self.snapshot
+        on_desk = {v.profile for v in snap.agents} if snap is not None else None
+        offered, left_out = P.offers(edit, on_desk)
+        by = {o.profile: o for o in offered}
+        rows = [(o.profile, P.offer_label(o)) for o in sorted(offered, key=lambda o: o.on_desk)]
         rows.append((P.CLI, "another assistant that runs in a terminal (like Claude, Gemini or Codex)"))
+        note = "Only the Voice Desk list will get a new entry. No agent's own files will change."
+        if left_out:
+            they = "it is" if len(left_out) == 1 else "they are"
+            note += (f" Not offered: {', '.join(left_out)} (the desk's rules say {they} not an agent, so an entry "
+                     "would not give it a column).")
 
         def confirm(profile: Optional[str], display: str, names: str, voice: str) -> None:
-            body = [Text("This is added to the Voice Desk list, and nothing else is touched:"),
+            o = by.get(profile or "")
+            entry_only = o is not None and o.on_desk
+            head = (f"{display} already has a column on the desk. Only its entry will be added to the Voice Desk "
+                    "list, and nothing else will be touched:" if entry_only else
+                    "This will be added to the Voice Desk list, and nothing else will be touched:")
+            body = [Text(head),
                     Text(f"  name            {display}"),
                     Text(f"  answers to      {', '.join(gridedit.parse_names(names, display))}"),
                     Text(f"  voice           {D.voice_label(voice) if voice else 'silent: no voice'}"),
@@ -3427,21 +3559,40 @@ class Desk(App):
                                                  else "another terminal assistant")),
                     Text(f"  kind            {gridedit.kind_for(profile)}")]
             if profile:
-                body.append(Text(f"Then the desk reads {profile}'s own settings (only reads) and fills its column: "
-                                 "model, thinking effort, sign-in, backups, Telegram bot, terminal window, Team "
-                                 "Room. Anything missing shows red with the reason.", style=DIM))
-            body += [Text(""), Text(P.NEEDS_AGENT, style=DIM), Text(""), self.dry_line()]
+                body.append(Text(f"Then the desk will read {profile}'s own settings (only read them) and fill its "
+                                 "column: model, thinking effort, sign-in, backups, Telegram bot, terminal window, "
+                                 "Team Room. Anything missing will show red with the reason.", style=DIM))
+                if not self.is_armed:
+                    body.append(Text(f"Dry run: the column will be shown that way, marked \"{PREVIEW}\", and nothing "
+                                     "will be written.", style=COLOUR[D.YELLOW]))
+            body += [Text(""), Text(P.ahead(P.NEEDS_AGENT), style=DIM), Text(""), self.dry_line()]
             loader = self.loader
+            shortcuts = self.desk_paths.shortcuts if self.desk_paths is not None else None
+
+            def add() -> E.Result:
+                res = P.add_agent(edit, display, names, voice or None, profile=profile)
+                if profile and res.ok and res.dry:       # a dry run SHOWS the would-be column; it writes nothing
+                    try:
+                        self.keep_preview("agent", profile, P.preview_agent(edit, profile, display, names,
+                                                                            voice or None, loader=loader,
+                                                                            shortcuts=shortcuts))
+                        res = dataclasses.replace(res, message=res.message + f" {display}'s column shows it, marked "
+                                                  f"\"{PREVIEW}\", until the desk closes.")
+                    except Exception as exc:             # noqa: BLE001  a picture must never take the desk down
+                        res = dataclasses.replace(res, message=res.message + " (The would-be column could not be "
+                                                  f"shown: {type(exc).__name__}.)")
+                return res
 
             def jobs() -> list:
-                out = [lambda: P.add_agent(edit, display, names, voice or None, profile=profile)]
+                out = [add]
                 if profile:
                     who = profile
                     out.append(lambda: P.setup_report(edit, who, display, loader=loader))
                 return out
 
+            title = f"Add {display}'s entry to the Voice Desk list?" if entry_only else f"Add {display}?"
             self.push_screen(
-                NoticePopup(f"Add {display}?", join(body), ask=f"yes, add {display}"),
+                NoticePopup(title, join(body), ask=f"yes, add {display}" + ("'s entry" if entry_only else "")),
                 lambda yes: self.run_jobs(jobs()) if yes else None)
 
         def typed_voice(profile: Optional[str], display: str, names: str) -> None:
@@ -3508,9 +3659,7 @@ class Desk(App):
 
             self.push_screen(AskPopup("New agent: its name", "The name shown on the desk and spoken back.", start), named)
 
-        self.push_screen(PickPopup("Add an agent to the Voice Desk list", rows,
-                                   note="Only the Voice Desk list gets a new block. No agent's own files change."),
-                         ask_name)
+        self.push_screen(PickPopup("Add an agent's entry to the Voice Desk list", rows, note=note), ask_name)
 
     def action_remove_agent(self) -> None:
         """d: take an agent out of the Voice Desk list, after a confirm line that shows exactly what goes."""
@@ -3532,7 +3681,7 @@ class Desk(App):
             except Exception as exc:                     # noqa: BLE001
                 self.push_screen(NoticePopup("Remove an agent", Text(f"Nothing was removed ({exc}).")))
                 return
-            body = [Text(f"Exactly these {len(plan.block)} lines are removed from the Voice Desk list:")]
+            body = [Text(f"Exactly these {len(plan.block)} lines will be removed from the Voice Desk list:")]
             body += [Text("  - " + ln, style=COLOUR[D.RED]) for ln in plan.block]
             body += [Text("")] + [Text(part) for part in textwrap.wrap(plan.stays, 92)]
             body += [Text("u puts it back.", style=DIM), Text(""), self.dry_line()]
@@ -3611,14 +3760,26 @@ class Desk(App):
         self.action_reread()
 
     def action_undo(self) -> None:
+        """u: the newest change from the desk, run backwards. Kylie 2026-11-19: on an unarmed desk u offered to undo
+        a REAL earlier change without a word about the dry run. Every undo path goes through the armed gate (proved
+        by tests/test_acd_followup.py, with a tripwire on every write), and the box now says so before Y."""
         edit, loader, runner = self.edit, self.loader, self.runner
         last = E.last_undoable(edit)
         if last is None:
             self.push_screen(NoticePopup("Undo", Text("There is no change from the desk to undo.")))
             return
-        body = join([Text("The newest change from the desk:"), Text("  " + str(last.get("what"))), Text(""),
-                     Text("Undo runs it backwards through the same safe path (backup, read back).", style=DIM)])
-        self.push_screen(NoticePopup("Undo the newest change?", body, ask="yes, undo it"),
+        dry = not self.is_armed
+        lines = [Text("The newest change from the desk:"), Text("  " + str(last.get("what"))), Text("")]
+        if dry:
+            lines += [Text(UNDO_DRY, style=COLOUR[D.YELLOW]),
+                      Text(f"Y will only show what undoing it would change ({E.why_not_armed(edit)}); no file will "
+                           "be written, and the change stays as it is.", style=DIM)]
+        else:
+            lines += [Text("Undo will run it backwards through the same safe path (backup, read back).", style=DIM),
+                      Text(""), self.dry_line()]
+        title = "Undo the newest change?" + (" (dry run: nothing will change)" if dry else "")
+        self.push_screen(NoticePopup(title, join(lines),
+                                     ask="yes, show what undoing it would change" if dry else "yes, undo it"),
                          lambda yes: self.run_jobs([lambda: E.undo(edit, loader=loader, runner=runner)]) if yes else None)
 
     def action_restart_review(self) -> None:
