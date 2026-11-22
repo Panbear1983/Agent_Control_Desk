@@ -151,8 +151,8 @@ class TheMarkOnTheScreen(unittest.IsolatedAsyncioTestCase):
             row_lines = [ln for ln in lines if "dry run, not saved: " in ln]
             self.assertEqual(len(row_lines), 1, "the would-be row is on the screen, its mark visible\n"
                              + "\n".join(lines))
-            self.assertRegex(row_lines[0], r"^\s+dry run, not saved: Family\b[^·]*… ",
-                             "the mark whole, the long name cut")
+            self.assertRegex(row_lines[0], rf"^\s+dry run, not saved: {LONG}\s+■",
+                             "the mark whole; since round 4 the row names make room, so the long name is whole too")
             self.assertIn("not a member", row_lines[0], "the mark is on the same line as the row's lights")
             keep("1_would_be_row_long_name", app)
         self.assertEqual(F.tree_hashes(w.root), before, "the dry run wrote nothing")

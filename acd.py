@@ -1045,6 +1045,14 @@ def _sentence(words: str) -> str:
 STRIP_LINES = 3                          # the strip never runs past three lines: the most important facts first
 
 
+def kept_fact(fact: str) -> bool:
+    """A fact the strip's three-line cut never drops, and never cuts in half: the red "what to do" line, and a would-be
+    row's dry-run sentence. Kylie 2026-11-22 (round 4): on a row with a long group name, or in a narrow window, the
+    cut dropped "Dry run, not saved: this row is only shown ..." (and in a narrow window the "what to do" too). The
+    other facts go first; when these alone still need more than three lines, the strip takes the lines they need."""
+    return fact.startswith("What to do:") or fact == _sentence(PREVIEW_ROW)
+
+
 def strip_text(row: Row, col: Any, cell: Cell, width: int = 120, armed: bool = False, nudge: bool = False) -> Text:
     """The strip under the table: the story of the chosen cell, most important first, each fact said ONCE, in at
     most three lines; then what Enter does there. nudge=True (Enter was pressed on a cell with no menu) lights
@@ -1088,12 +1096,15 @@ def strip_text(row: Row, col: Any, cell: Cell, width: int = 120, armed: bool = F
         return textwrap.wrap(head + " ".join(some + ([tail] if tail else [])), width) or [head]
 
     lines = wrapped(facts)
-    while len(lines) > STRIP_LINES and len(facts) > 1:      # the least important fact is the last one: it goes first
-        facts.pop()
+    while len(lines) > STRIP_LINES:                         # the least important fact is the last one: it goes first
+        drop = next((i for i in range(len(facts) - 1, 0, -1) if not kept_fact(facts[i])), None)
+        if drop is None:
+            break
+        facts.pop(drop)
         lines = wrapped(facts)
-    if len(lines) > STRIP_LINES:                            # one fact alone is too long: it is cut between two words
-        lines = lines[:STRIP_LINES]
-        lines[-1] = cut_words(lines[-1] + " …", width)
+    if len(lines) > STRIP_LINES and not any(kept_fact(f) for f in facts):
+        lines = lines[:STRIP_LINES]                         # one fact alone is too long: it is cut between two words
+        lines[-1] = cut_words(lines[-1] + " …", width)      # (a kept fact is never cut: the strip takes more lines)
     at = 0
     tail_from = len(head + " ".join(facts)) + (1 if facts else 0) if tail else None
     for i, ln in enumerate(lines):
@@ -1839,14 +1850,25 @@ LABEL_WIDTH = 28
 COL_MIN, COL_MAX = 18, 34
 
 
-def label_width(seen: int, width: int, columns: int) -> int:
+def label_width(seen: int, width: int, columns: int, base: int = LABEL_WIDTH) -> int:
     """How wide the pinned row-names column is. When not every column fits beside it, it takes up the few
     characters left over, so that what scrolls is a whole number of columns: at either end of the sideways scroll
-    no half column sticks out from under the row names."""
-    room, each = seen - (LABEL_WIDTH + 2), width + 2
+    no half column sticks out from under the row names. `base` is LABEL_WIDTH, or more for a would-be row's name
+    (names_base)."""
+    room, each = seen - (base + 2), width + 2
     if room <= 0 or columns * each <= room:
-        return LABEL_WIDTH
-    return LABEL_WIDTH + room % each
+        return base
+    return base + room % each
+
+
+def names_base(rows: list, seen: int) -> int:
+    """How wide the row names need to be before the leftover above: LABEL_WIDTH, or wider when a dry run's would-be
+    group row is on the table, so its mark AND its group's name show whole (Kylie 2026-11-22, round 4: right after
+    the first would-be row the column was narrow and the name was cut to "Test…"). That part is never more than a
+    third of the table, so the agents keep room (label_width may add the few characters a half column would leave
+    over); a name too long for it is cut after the mark, with an ellipsis (label_cell)."""
+    need = max((2 + len(r.label) for r in rows if r.group is not None and r.group.preview), default=0)
+    return max(LABEL_WIDTH, min(need, seen // 3))
 
 
 def keys_text(width: int, note: str = "") -> Text:
@@ -1892,9 +1914,15 @@ class DeskTable(DataTable):
 
     def on_resize(self, event: events.Resize) -> None:
         """The strip under the table grew a line and the table got shorter (a 30-row pane): the chosen row is
-        scrolled back into sight instead of being left just under the bottom edge."""
+        scrolled back into sight instead of being left just under the bottom edge. A shorter table can also get a
+        scroll bar that takes two characters of its width: the screen then checks the row names' width again
+        (snap_then_hint), so no agent column is cut and the "more columns" line names the right ones (round 4: a
+        would-be row's strip can take more than three lines)."""
         if self.row_count:
             self.call_after_refresh(self.keep_cursor_in_sight)
+            recheck = getattr(self.screen, "snap_then_hint", None)
+            if recheck is not None:
+                self.call_after_refresh(recheck)
 
     def keep_cursor_in_sight(self) -> None:
         if self.row_count:
@@ -2025,7 +2053,7 @@ class TableScreen(Screen):
         keep_row = self.rows[table.cursor_coordinate.row].key if self.rows and table.row_count else ""
         keep_col = table.cursor_coordinate.column if table.row_count else 1
         keep_scroll = (table.scroll_x, table.scroll_y)
-        names = self.names_width(table, width, len(cols))
+        names = self.names_width(table, width, len(cols), rows)
         shape = (tuple(r.key for r in rows), tuple((col_id(c), getattr(c, "preview", False)) for c in cols), width,
                  names)
         self.rows, self.cols = rows, cols
@@ -2065,9 +2093,9 @@ class TableScreen(Screen):
         self.show_strip()
         self.call_after_refresh(self.snap_then_hint)
 
-    def names_width(self, table: DataTable, width: int, columns: int) -> int:
+    def names_width(self, table: DataTable, width: int, columns: int, rows: list) -> int:
         seen = table.scrollable_content_region.width or self.size.width or self.app.size.width
-        return label_width(seen, width, columns)
+        return label_width(seen, width, columns, names_base(rows, seen))
 
     def go(self, row_key: str, column: Any = None) -> bool:
         """Put the cursor on a row (by its key) and a column: a number (0 = the row names), an agent's name, or
@@ -2133,7 +2161,7 @@ class TableScreen(Screen):
             table = self.query_one("#table", DeskTable)
         except Exception:                               # noqa: BLE001  the screen is closing
             return
-        if self.shape and self.names_width(table, self.shape[2], len(self.cols)) != self.shape[3]:
+        if self.shape and self.names_width(table, self.shape[2], len(self.cols), self.rows) != self.shape[3]:
             self.show(self.app.snapshot)                 # the table's real width is known now (a scroll bar came or went)
             return
         table.snap_columns()
