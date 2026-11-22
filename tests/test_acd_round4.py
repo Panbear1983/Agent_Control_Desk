@@ -7,6 +7,8 @@
                      long name, or a 120-wide window, dropped it and left only "(dry run, not saved)" in the head
     2. the column    right after the FIRST would-be row is added, the row-name column is already wide enough for the
                      mark and the group's name (on main it was cut to "Test…" until a second row came)
+    2b. Chinese      the same, measured in screen cells: a Chinese character takes two, so af94951 (which counted
+                     characters) drew "家庭與朋友群組" as "家庭與朋" at 160x45, clipped with no ellipsis
 
 Both proved on the drawn screen of a headless desk, not only in the data. Throw-away folders only, made-up group IDs
 and bot tokens, a fake Telegram; urllib's urlopen is a tripwire for the whole module.
@@ -22,6 +24,8 @@ import unittest
 import urllib.request
 from pathlib import Path
 from unittest import mock
+
+from rich.cells import cell_len
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import tests  # noqa: E402,F401
@@ -173,7 +177,8 @@ class WideOnTheScreen(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(rows), 1, "\n".join(screen_lines(app)))
             self.assertIn(SENTENCE, drawn(app))
             self.columns_agree(app)
-            keep(f"r4_2_first_row_{'long' if name == LONG else 'short'}_name_{size[0]}x{size[1]}", app)
+            label = {LONG: "long", SHORT: "short", CHINESE: "chinese", CHINESE_LONG: "chinese_long"}[name]
+            keep(f"r4_2_first_row_{label}_name_{size[0]}x{size[1]}", app)
         self.assertEqual(F.tree_hashes(w.root), before, "the dry run wrote nothing")
         return rows[0]
 
@@ -188,6 +193,50 @@ class WideOnTheScreen(unittest.IsolatedAsyncioTestCase):
         for size in ((160, 45), (120, 50), (100, 50)):
             with self.subTest(size=size):
                 self.assertRegex(await self.first_row(size, LONG), r"^\s+dry run, not saved: Family and[^■]*… +■")
+
+
+# ---- 2b. the same for a Chinese group name (Kylie's review of af94951) -------------------------------------------
+# A Chinese character takes two screen cells. af94951 measured the name in characters, so at 160x45 the first
+# would-be row "家庭與朋友群組" was drawn as "家庭與朋", clipped by the table with no ellipsis.
+CHINESE = "家庭與朋友群組"
+CHINESE_LONG = "家庭與朋友週末聚會群組"            # too long for the row names of a narrow window
+
+
+class ChineseNameMeasuredOnTheScreen(unittest.TestCase):
+    def test_the_names_column_counts_screen_cells_not_characters(self):
+        _snap, row = would_be_row(CHINESE)
+        need = 2 + cell_len(f"{acd.PREVIEW}: {CHINESE}")
+        self.assertEqual(need, 2 + len(acd.PREVIEW) + 2 + 2 * len(CHINESE))
+        self.assertEqual(acd.names_base([row], 200), need)
+
+    def test_a_cut_chinese_name_fits_its_column_and_ends_in_an_ellipsis(self):
+        _snap, row = would_be_row(CHINESE)
+        head = "  " + acd.PREVIEW + ": "
+        for room in range(acd.LABEL_WIDTH, 2 + cell_len(row.label) + 1):
+            with self.subTest(room=room):
+                got = acd.label_cell(row, room).plain
+                self.assertTrue(got.startswith(head), "the mark is always whole")
+                self.assertLessEqual(cell_len(got), room, f"{got!r} is wider than its column: the table clips it")
+                if got != head + CHINESE:
+                    self.assertTrue(got.endswith("…"), got)
+                    self.assertTrue(CHINESE.startswith(got[len(head):-1]), got)
+
+
+class ChineseNameOnTheScreen(WideOnTheScreen):
+    async def test_right_after_the_first_would_be_row_its_name_is_whole(self):
+        for size in ((160, 45), (200, 60), (80, 50)):
+            with self.subTest(size=size):
+                self.assertRegex(await self.first_row(size, CHINESE), rf"^\s+dry run, not saved: {CHINESE}\s+■",
+                                 "the mark and the whole Chinese name, then the first light")
+
+    async def test_a_narrower_window_keeps_the_mark_and_cuts_only_the_name(self):
+        for size in ((100, 50), (80, 50)):
+            with self.subTest(size=size):
+                got = await self.first_row(size, CHINESE_LONG)
+                self.assertRegex(got, r"^\s+dry run, not saved: \S+… +■", "the name ends in an ellipsis, not clipped "
+                                 "silently by the table")
+                kept = re.sub(r"^\s+dry run, not saved: (\S+)… +■.*$", r"\1", got)
+                self.assertTrue(CHINESE_LONG.startswith(kept), got)
 
 
 if __name__ == "__main__":

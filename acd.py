@@ -56,6 +56,7 @@ import textwrap
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
+from rich.cells import cell_len
 from rich.text import Text
 from textual import events, work
 from textual.app import App, ComposeResult
@@ -852,13 +853,14 @@ def group_label(g: D.GroupView) -> str:
 
 
 def label_cell(r: "Row", room: int) -> Text:
-    """What the row-name column draws for one row, `room` characters wide. A dry run's would-be row keeps its mark
-    whole and in yellow; only the group's name after it is cut (ending in an ellipsis)."""
+    """What the row-name column draws for one row, `room` screen cells wide. A dry run's would-be row keeps its mark
+    whole and in yellow; only the group's name after it is cut (ending in an ellipsis). Measured in screen cells, not
+    characters (Kylie 2026-11-22: a Chinese character takes two, and "家庭與朋友群組" was clipped with no ellipsis)."""
     if r.group is not None and r.group.preview:
         head = PREVIEW + ": "
         t = Text("  ")
         t.append(head, style=COLOUR[D.YELLOW])
-        t.append(cut_words(r.group.name, max(1, room - 2 - len(head))))
+        t.append(cut_cells(r.group.name, max(1, room - 2 - cell_len(head))))
         return t
     return Text("  " + r.label)
 
@@ -1016,6 +1018,24 @@ def cut_words(words: str, room: int) -> str:
     if len(words) <= room:
         return words
     keep = words[:max(1, room - 1)]
+    if " " in keep and not words[len(keep):len(keep) + 1].isspace():
+        keep = keep[:keep.rindex(" ")]
+    return keep.rstrip(" ,;:(") + "…"
+
+
+def cut_cells(words: str, room: int) -> str:
+    """cut_words, measured in screen cells instead of characters: a Chinese character takes two cells, so a Chinese
+    name is cut where the column really ends, still between two words when it has spaces, and ends in "…"."""
+    if cell_len(words) <= room:
+        return words
+    keep, used = "", 0
+    for ch in words:
+        used += cell_len(ch)
+        if used > room - 1:
+            break
+        keep += ch
+    if not keep:
+        return "…"
     if " " in keep and not words[len(keep):len(keep) + 1].isspace():
         keep = keep[:keep.rindex(" ")]
     return keep.rstrip(" ,;:(") + "…"
@@ -1866,8 +1886,9 @@ def names_base(rows: list, seen: int) -> int:
     group row is on the table, so its mark AND its group's name show whole (Kylie 2026-11-22, round 4: right after
     the first would-be row the column was narrow and the name was cut to "Test…"). That part is never more than a
     third of the table, so the agents keep room (label_width may add the few characters a half column would leave
-    over); a name too long for it is cut after the mark, with an ellipsis (label_cell)."""
-    need = max((2 + len(r.label) for r in rows if r.group is not None and r.group.preview), default=0)
+    over); a name too long for it is cut after the mark, with an ellipsis (label_cell). Measured in screen cells: a
+    Chinese name takes two per character."""
+    need = max((2 + cell_len(r.label) for r in rows if r.group is not None and r.group.preview), default=0)
     return max(LABEL_WIDTH, min(need, seen // 3))
 
 
