@@ -426,7 +426,8 @@ class OnTheDesk(unittest.IsolatedAsyncioTestCase):
             # night_owl's folder makes it a column already, so n adds only its entry (Kylie 2026-11-19)
             self.assertIn("Add Night Owl's entry to the Voice Desk list?", words)
             self.assertIn("kind            hermes", words)
-            self.assertIn("fill its column", words)
+            self.assertNotIn("fill its column", words, "it already has a column (Kylie 2026-11-22)")
+            self.assertIn("Night Owl's column stays where it is", words)
             await pilot.press("y")
             await settle(app, pilot)
             added, report = app.last_results

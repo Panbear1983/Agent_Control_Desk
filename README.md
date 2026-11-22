@@ -80,27 +80,35 @@ read the whole team at a glance, and Enter on a cell opens a small menu of the c
   and it is proved to write nothing (every kind of undo, under a tripwire on every way to write a file).
 - **A dry run shows the would-be row or column.** After <kbd>n</kbd> or <kbd>g</kbd> on a desk that is not armed,
   the new column or group row appears on the table, marked "dry run, not saved", with its real lights (green,
-  red with what to do, blank), so the colours can be seen without writing anything. It stays until the desk is
-  closed; Enter on it can take it off the screen.
+  red with what to do, blank), so the colours can be seen without writing anything. The mark comes first (the
+  row's name is "dry run, not saved: " and then the group's name, cut with "…" when it is long; a would-be column
+  has the mark above its name), so it is never cut off. It stays until the desk is closed; Enter on it can take it
+  off the screen. After <kbd>g</kbd> the cursor lands on the new row's first red cell, so the line under the
+  table already says that cell's reason and what to do.
 - **It never restarts anything on its own.** When a change needs an agent restarted, the desk says so and waits.
 - **It tells you when the settings lie.** If something else changed a setting, or an agent has quietly been
   answering on a backup, the cell turns red or a banner appears.
 - **A new agent arrives filled in.** <kbd>n</kbd> adds a Hermes profile by the name it was created with. Every
   profile folder is a column by itself, so a profile that already has a column but no entry in `agents.toml` is
-  offered as exactly that ("already has a column; add only its entry"); profiles the rules file hides are not
-  offered. Its block
+  offered as exactly that ("already has a column; add only its entry"), and the next steps and the confirm say so
+  (its entry's name, not "new agent"; its column stays, it does not get a new one); profiles the rules file hides
+  are not offered. Its block
   in `agents.toml` says `kind = "hermes"` (another terminal assistant gets `kind = "cli"`), and the desk then reads
   that profile's own files, read-only, to fill its column: model, thinking effort, sign-in, backups, Telegram bot
   (is a token there, is the bot connected), terminal window, Team Room, Siri shortcut. Anything missing is red,
   "not set up", with the reason. No token value is ever shown or kept, and no Telegram call is made.
 - **An agent with no bot is never "on" in Telegram.** It shows "no bot" in the Telegram team group row
   as in the group rows (its Team Room lines still reach the group as text, through the lead's bot; the switch is
-  unchanged).
+  unchanged). One colour rule: "no bot" is **red only where the agent is marked in a group row** (it cannot be
+  there); in the old "Telegram team group" row it stays grey, because nothing is wrong there; marked not in a
+  group, its cell is blank. The <kbd>g</kbd> box and the "mark it in" confirm say the same.
 - **Telegram groups get a row each.** <kbd>g</kbd> adds a group row by hand: its name and its ID, typed once
   (groups the agents' logs have seen are offered, never added by themselves). The desk then asks Telegram, with
   each agent's own bot and `getChatMember` only, whether that bot is in the group: green it is and the gateway has
   it connected, red it is not or it is not confirmed (with which bot to add, then <kbd>c</kbd>), blank marked "not
-  in this group". Each cell also shows that agent's voice mode there (Off, Voice-back, Always). The rows live only
+  in this group". "Every agent marked in" means every agent that has a bot; the ones with no bot are named in the
+  box and the result as "no bot, marked not in this group", and their cells are blank. Each cell also shows that
+  agent's voice mode there (Off, Voice-back, Always). The rows live only
   in the desk's own settings file on the Mac (`docs/tg_groups.example.json` shows the shape with made-up IDs).
   Removing a row takes it off the desk only; no bot ever leaves a group.
 

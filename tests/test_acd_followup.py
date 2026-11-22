@@ -508,7 +508,7 @@ class DryRunShows(unittest.IsolatedAsyncioTestCase):
             await show(app, pilot)
             screen = app.screen
             row = next(x for x in screen.rows if x.key == key)
-            self.assertIn("(dry run, not saved)", row.label)
+            self.assertTrue(row.label.startswith(acd.PREVIEW + ": "), "the mark first (Kylie 2026-11-22)")
             self.assertTrue(screen.go(key, "Jarvis"))
             await pilot.pause()
             self.assertEqual(screen.at()[2].status, D.GREEN, "member, and its bot connected")
@@ -522,7 +522,8 @@ class DryRunShows(unittest.IsolatedAsyncioTestCase):
             self.assertIn("press c to check again", " ".join(kylie.detail))
             self.assertTrue(screen.go(key, "Esther"))
             await pilot.pause()
-            self.assertEqual((screen.at()[2].status, screen.at()[2].short), (D.RED, "no bot"))
+            # no bot of its own: "every agent" leaves it marked not in, blank (Kylie 2026-11-22, round 3)
+            self.assertTrue(screen.at()[2].blank)
             # c asks Telegram again about the would-be row too (read-only); Kylie's bot was added meanwhile
             fake.answers[(FAMILY, BOT["assistant"])] = member("kylie_fake_bot")
             await pilot.press("c")

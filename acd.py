@@ -843,7 +843,31 @@ def group_key(gid: str) -> str:
 
 
 def group_label(g: D.GroupView) -> str:
-    return f"Telegram group: {g.name}" + (" (Team Room)" if g.team else "") + (f" ({PREVIEW})" if g.preview else "")
+    """The row's name. A dry run's would-be row starts with its mark (Kylie 2026-11-22: the row-name column is
+    about 26 characters wide, and a mark at the END of the name was cut off, so it could not be seen); the group's
+    name follows and is the part that gets cut, with an ellipsis (label_cell)."""
+    if g.preview:
+        return f"{PREVIEW}: {g.name}"
+    return f"Telegram group: {g.name}" + (" (Team Room)" if g.team else "")
+
+
+def label_cell(r: "Row", room: int) -> Text:
+    """What the row-name column draws for one row, `room` characters wide. A dry run's would-be row keeps its mark
+    whole and in yellow; only the group's name after it is cut (ending in an ellipsis)."""
+    if r.group is not None and r.group.preview:
+        head = PREVIEW + ": "
+        t = Text("  ")
+        t.append(head, style=COLOUR[D.YELLOW])
+        t.append(cut_words(r.group.name, max(1, room - 2 - len(head))))
+        return t
+    return Text("  " + r.label)
+
+
+def strip_name(row: "Row") -> str:
+    """The row's name as the strip under the table says it: a would-be row by its group's name, then its mark."""
+    if row.group is not None and row.group.preview:
+        return f"Telegram group \"{row.group.name}\" ({PREVIEW})"
+    return row.label.strip()
 
 
 # Kylie 2026-11-19: on a desk that is not armed, n and g wrote nothing and SHOWED nothing, so the colours of a new
@@ -857,6 +881,11 @@ PREVIEW_COLUMN = (f"{PREVIEW.capitalize()}: this column shows what the new Voice
 PREVIEW_LOCKED = ("Dry run, not saved: this is only a picture of what the change would give, so nothing can be "
                   "changed in it. Arm the desk and do it again to really save it.")
 UNDO_DRY = "DRY RUN: nothing will change."               # u on a desk that is not armed says this before Y
+# Kylie 2026-11-22: Builder's "no bot" was red in a new group row but grey in the old team-group row. One rule:
+NO_BOT_RULE = ("\"No bot\" is red only where an agent with no Telegram bot of its own is marked in a group row (it "
+               "cannot be there). In the old row \"Telegram team group\" it stays grey: there its Team Room lines "
+               "reach the group through the lead's bot, so nothing is wrong. Marked not in a group, its cell is blank.")
+NO_BOT_OUT = "no bot, marked not in this group"
 
 
 def group_of(snap: Optional[D.Snapshot], gid: str) -> Optional[D.GroupView]:
@@ -906,7 +935,10 @@ def group_cell(g: D.GroupView, col: Any) -> Cell:
     setting = group_key(g.id)
     where = f"the Telegram group \"{g.name}\""
     if not g.marks.get(v.profile):
-        return Cell(None, "", ([PREVIEW_ROW] if g.preview else [])
+        chk = g.checks.get(v.profile)
+        no_bot = ([f"No bot: {name} has no Telegram bot of its own, so it is marked not in {where}"]
+                  if chk is not None and chk.state == TG.NO_TOKEN else [])
+        return Cell(None, "", no_bot + ([PREVIEW_ROW] if g.preview else [])
                     + [f"{name} is marked not in {where}: a mark on the desk only (nothing in Telegram "
                        "changes)", "Enter marks it in this group; the desk then asks Telegram whether its "
                        "bot is there"], setting=setting)
@@ -930,12 +962,14 @@ def group_cell(g: D.GroupView, col: Any) -> Cell:
     else:
         status, words = D.RED, chk.words
         detail += [chk.why[:1].upper() + chk.why[1:], group_hint(name, g, chk)]
+    if g.preview:
+        # after the reason and what to do: the strip under the table drops its last facts first when it runs out of
+        # its three lines, and the red "what to do" line must never be the one that goes (Kylie 2026-11-22)
+        detail.append(PREVIEW_ROW)
     detail.append(mode_said)
     if chk is not None and chk.at and chk.state != TG.NO_TELEGRAM:
         detail.append(f"Asked Telegram {when(chk.at)}")
     detail.append("The light is only about the bot being in the group; the voice mode is separate")
-    if g.preview:
-        detail.insert(0, PREVIEW_ROW)
     return Cell(status, words + (MODE_SPLIT + mode if mode else ""), detail, setting=setting, short=words)
 
 
@@ -1020,7 +1054,7 @@ def strip_text(row: Row, col: Any, cell: Cell, width: int = 120, armed: bool = F
         t.append(row.label, style=f"bold {COLOUR[D.BLUE]}")
         return t
     if col is None:
-        t.append(row.label + (": " if row.key.startswith(GROUP_ROW) else ", every agent: "),
+        t.append(strip_name(row) + (": " if row.key.startswith(GROUP_ROW) else ", every agent: "),
                  style=f"bold {COLOUR[D.BLUE]}")
         if row.key.startswith(GROUP_ROW) and row.group is not None:
             g = row.group
@@ -1035,7 +1069,7 @@ def strip_text(row: Row, col: Any, cell: Cell, width: int = 120, armed: bool = F
         t.append("Enter opens the same choices and applies one of them to every agent it applies to, after one "
                  "confirmation that lists each agent's before and after.")
         return t
-    head = f"{col.name}, {row.label.strip()}: "
+    head = f"{col.name}, {strip_name(row)}: "
     if cell.blank and not cell.setting:
         t.append(head, style=f"bold {COLOUR[D.BLUE]}")
         t.append("Nothing to change here: this row does not apply to " + col.name + "." if nudge else
@@ -2002,10 +2036,11 @@ class TableScreen(Screen):
             table.clear(columns=True)
             table.add_column(Text("\nSetting", style=DIM), key="setting", width=names)
             for c in cols:
-                head = Text(c.name, style="bold")
-                if getattr(c, "preview", False):
-                    head.append("\n" + PREVIEW, style=COLOUR[D.YELLOW])
+                if getattr(c, "preview", False):        # its mark first, whole (Kylie 2026-11-22), then the name
+                    head = Text(PREVIEW, style=COLOUR[D.YELLOW])
+                    head.append("\n" + c.name, style="bold")
                 else:
+                    head = Text(c.name, style="bold")
                     head.append("\n" + (getattr(c, "role", "") or ("called by name" if not is_agent(c) else "")),
                                 style=DIM)
                 table.add_column(head, key=col_id(c), width=width)
@@ -2017,7 +2052,7 @@ class TableScreen(Screen):
             if r.section:
                 table.add_row(Text(r.label, style=f"bold {COLOUR[D.BLUE]}"), *[Text("") for _ in cols], key=r.key)
             else:
-                table.add_row(Text("  " + r.label), *[cell_text(self.cells[(r.key, col_id(c))], width) for c in cols],
+                table.add_row(label_cell(r, names), *[cell_text(self.cells[(r.key, col_id(c))], width) for c in cols],
                               key=r.key)
         if rows:
             at = next((i for i, r in enumerate(rows) if r.key == keep_row), None)
@@ -2050,6 +2085,18 @@ class TableScreen(Screen):
         if not 0 <= c <= len(self.cols):
             return False
         table.move_cursor(row=r, column=c)
+        return True
+
+    def land(self, row_key: str) -> bool:
+        """Put the cursor on a row's first red cell (else its first cell with a light), so the strip under the table
+        tells that cell's story, its red "what to do" line included. False when the row is not on the table."""
+        if not any(r.key == row_key for r in self.rows):
+            return False
+        cells = [(i, self.cells.get((row_key, col_id(c)))) for i, c in enumerate(self.cols)]
+        lit = [(i, c) for i, c in cells if c is not None and not c.blank]
+        pick = next((i for i, c in lit if c.status == D.RED), lit[0][0] if lit else 0)
+        self.go(row_key, pick + 1)
+        self.show_strip()
         return True
 
     def at(self) -> tuple[Optional[Row], Any, Optional[Cell]]:
@@ -2196,6 +2243,9 @@ class Desk(App):
         # a dry run's would-be rows and columns, shown on the table and never saved (Kylie 2026-11-19)
         self.preview_groups: dict = {}                           # group ID -> D.GroupView (preview=True)
         self.preview_agents: dict = {}                           # profile -> the AgentView fields its entry would give
+        # after g: the next read puts the cursor on the new row's first red cell, so the strip under the table shows
+        # its reason and what to do at once, with no cursor move (Kylie 2026-11-22)
+        self.land_on = ""
         self.raw_snapshot: Optional[D.Snapshot] = None           # the newest read, before the overlays
         self.listener_now: Optional[P.ListenerView] = None
         self.synth, self.probe = synth, probe                    # tests pass a fake voice maker
@@ -2336,6 +2386,8 @@ class Desk(App):
         for screen in self.screen_stack:
             if isinstance(screen, TableScreen):
                 screen.show(snap)
+                if self.land_on and screen.land(self.land_on):
+                    self.land_on = ""
         if self.usage is not None and self.autostart and self.usage.due(self.usage_services()):
             self.read_usage_in_background()
         if self.autostart and not self.groups_asked and real_groups and self.telegram is not None:
@@ -2935,9 +2987,13 @@ class Desk(App):
                 return [f"The desk asks Telegram, with {v.name}'s own bot, whether it is in \"{group}\" "
                         "(getChatMember). Nothing is changed or written."]
             if tok == "mark|in":
-                return [f"{v.name} is marked in the group \"{group}\" on the desk.",
+                chk = g.checks.get(profile)
+                no_bot = chk is not None and chk.state == TG.NO_TOKEN
+                return [f"{v.name} will be marked in the group \"{group}\" on the desk.",
                         f"Then the desk asks Telegram whether {v.name}'s bot is there: green if it is, red with what "
-                        "to do if it is not. Nothing in Telegram changes."]
+                        "to do if it is not. Nothing in Telegram changes."] + (
+                    [f"{v.name} has no Telegram bot of its own, so its cell will show \"no bot\" in red.", NO_BOT_RULE]
+                    if no_bot else [])
             if tok == "mark|out":
                 return [f"{v.name} is marked not in the group \"{group}\": its cell goes blank.",
                         "A mark on the desk only: its bot stays in the group if it is there."]
@@ -3125,34 +3181,56 @@ class Desk(App):
             self.group_checks[(gid, p)] = c
         self.call_from_thread(self.ask_who, gid, name, names, got)
 
+    def land_on_group(self, gid: str) -> None:
+        self.land_on = group_key(gid)
+
     def ask_who(self, gid: str, name: str, names: dict, got: dict) -> None:
         """After Telegram's answers: who goes in the new row (the agents found in it, or every agent)."""
         if isinstance(self.screen, NoticePopup) and self.screen.title_words == "Add a Telegram group row":
             self.screen.dismiss(False)                   # the "asking Telegram ..." box
         edit = self.edit
         found = [p for p, c in got.items() if c.state == TG.MEMBER]
+        # an agent with no Telegram bot of its own can never be in a group: "every agent" means every agent that
+        # can be in it, and the others are said by name (Kylie 2026-11-22: the box listed Builder and Gamer as "in
+        # it" although the grid showed them "no bot")
+        no_bot = [p for p, c in got.items() if c.state == TG.NO_TOKEN]
+        can = [p for p in got if p not in no_bot]
         lines = [f"{names.get(p, p)}: {c.words} ({c.why})" for p, c in got.items()]
         n = len(found)
+        out_words = (f" {', '.join(names.get(p, p) for p in no_bot)}." if no_bot else "")
         note = ("What Telegram said, bot by bot:\n" + "\n".join("  " + ln for ln in lines) + "\n\n"
+                + (f"No bot of its own, so marked not in this group whichever you pick:{out_words}\n" if no_bot else "")
+                + NO_BOT_RULE + "\n\n"
                 + ("ARMED: the row will be written (backup, read back, u undoes it)." if self.is_armed else
                    f"DRY RUN ({E.why_not_armed(edit)}): nothing will be written. The row will be shown on the table, "
                    f"marked \"{PREVIEW}\", so its lights can be seen."))
+        every = (f"add it with every agent that has a bot marked in ({len(can)}): anyone not in it shows red with "
+                 "what to do" + (f"; {', '.join(names.get(p, p) for p in no_bot)}: {NO_BOT_OUT}" if no_bot else ""))
         rows = [("found", f"add it: the {n} agent{'s' if n != 1 else ''} found in it marked in, the others blank"),
-                ("all", "add it with every agent marked in: anyone not in it shows red with what to do")]
+                ("all", every)]
         profiles = list(got)
 
         def picked(tok: Optional[str]) -> None:
             if not tok:
                 return
-            marks = {p: (tok == "all" or p in found) for p in got}
+            marks = {p: ((tok == "all" and p in can) or p in found) for p in got}
 
             def add() -> E.Result:
                 res = TG.add_group(edit, gid, name, marks, names=names)
+                if res.ok and no_bot:                    # the box says what the grid shows for them
+                    said = res.message.rstrip()
+                    res = dataclasses.replace(res, message=said + ("" if said.endswith(".") else ".") + " Not in it: "
+                                              + ", ".join(names.get(p, p) for p in no_bot) + f" ({NO_BOT_OUT}).")
                 if res.ok and res.dry:                   # a dry run SHOWS the would-be row; it writes nothing
                     self.keep_preview("group", gid, D.preview_group(gid, name, marks, profiles, edit.grid,
                                                                     edit.gateway_state))
                     res = dataclasses.replace(res, message=res.message + f" The row is on the table, marked "
                                               f"\"{PREVIEW}\", until the desk closes.")
+                if res.ok:
+                    self.call_from_thread(self.land_on_group, gid)
+                    res = dataclasses.replace(res, message=res.message + " The cursor is on the new row, on its "
+                                              "first red cell if it has one: the line under the table says that "
+                                              "cell's reason and what to do.")
                 return res
             self.run_jobs([add])
 
@@ -3558,7 +3636,17 @@ class Desk(App):
                     Text("  it is           " + (f"the Hermes agent {profile}" if profile
                                                  else "another terminal assistant")),
                     Text(f"  kind            {gridedit.kind_for(profile)}")]
-            if profile:
+            if profile and entry_only:
+                # Kylie 2026-11-22: the box said the desk would "fill its column" for a profile that already HAS a
+                # column. What really happens: only its entry is added; the column stays and shows what it gives.
+                body.append(Text(f"{display}'s column stays where it is. With the entry it will also show its voice "
+                                 "and what it answers to, and the set-up check the desk makes for every listed "
+                                 f"agent (read from {profile}'s own settings, only read): anything missing will show "
+                                 "red with the reason.", style=DIM))
+                if not self.is_armed:
+                    body.append(Text(f"Dry run: its column will be shown that way, marked \"{PREVIEW}\", and nothing "
+                                     "will be written.", style=COLOUR[D.YELLOW]))
+            elif profile:
                 body.append(Text(f"Then the desk will read {profile}'s own settings (only read them) and fill its "
                                  "column: model, thinking effort, sign-in, backups, Telegram bot, terminal window, "
                                  "Team Room. Anything missing will show red with the reason.", style=DIM))
@@ -3648,15 +3736,24 @@ class Desk(App):
                 return
             profile = None if token == P.CLI else token
             start = next((name for prof, name in P.addable(edit) if prof == profile), "")
+            o = by.get(profile or "")
+            entry_only = o is not None and o.on_desk
 
             def named(text: Optional[str]) -> None:
                 if text is None:
                     return
                 if not text:
-                    self.push_screen(NoticePopup("Add an agent", Text("A new agent needs a name. Nothing was added.")))
+                    self.push_screen(NoticePopup("Add an agent's entry" if entry_only else "Add an agent", Text(
+                        ("Its entry needs a name." if entry_only else "A new agent needs a name.")
+                        + " Nothing was added.")))
                     return
                 ask_names(profile, text)
 
+            if entry_only:                   # Kylie 2026-11-22: it already has a column, so it is not a new agent
+                self.push_screen(AskPopup(f"{start or profile}'s entry in the Voice Desk list: its name",
+                                          f"{start or profile} already has a column on the desk; only its entry will "
+                                          "be added. The name shown on the desk and spoken back.", start), named)
+                return
             self.push_screen(AskPopup("New agent: its name", "The name shown on the desk and spoken back.", start), named)
 
         self.push_screen(PickPopup("Add an agent's entry to the Voice Desk list", rows, note=note), ask_name)
