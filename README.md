@@ -111,6 +111,15 @@ read the whole team at a glance, and Enter on a cell opens a small menu of the c
   agent's voice mode there (Off, Voice-back, Always). The rows live only
   in the desk's own settings file on the Mac (`docs/tg_groups.example.json` shows the shape with made-up IDs).
   Removing a row takes it off the desk only; no bot ever leaves a group.
+- **One home session per agent, as a picture.** The "Home session" row (first under WHERE IT SHOWS UP) shows, for
+  each Hermes agent, the conversation its terminal window is in (voice types into that window, so voice is on it
+  too), whether its Telegram private chat is on that same conversation, and how many other saved conversations
+  ("strays") it has: `home session: "<title>" | window: attached | Telegram: separate | strays: 4`. Red where
+  Telegram or the window sits on a different conversation, yellow when the desk cannot tell (two terminal chats
+  open), grey none. It is read-only: Hermes' own session lists and routing are opened read-only, the window's
+  session comes from Hermes' own record of its live terminal chat, and no key changes anything. The full list,
+  with the strays the desk *would* archive (soft-hide, never delete; a later step, only with your yes):
+  `.venv/bin/python acd_sessions.py`.
 
 ```bash
 ./acd.sh            # look, and try changes as dry runs

@@ -7,6 +7,9 @@ Rows are settings, columns are agents: Jarvis, Kylie, Builder, Esther, Wanna Buf
 and Codex (those three are there for their voices and the names that wake them; other rows are blank for them).
 Their "Mounted session" row picks the ONE open terminal session each of them talks to by voice (acd_mount.py):
 green its window is open, yellow mounted but not open (voice then says so and starts nothing else), grey none.
+The "Home session" row (acd_sessions.py, READ ONLY) shows, per Hermes agent, the session its terminal window is in
+(voice types into that window), whether its Telegram private chat is on that same session, and how many other saved
+sessions ("strays") it has: red where Telegram or the window sits on a different session. No key changes a session.
 Every cell starts with a light: green live everywhere, yellow saved but waiting on a restart or a fresh chat,
 blue a temporary override, red failed or changed behind the desk's back, grey off or not applicable.
 
@@ -76,6 +79,7 @@ import acd_groups as TG
 import acd_health as H
 import acd_mount as M
 import acd_parity as P
+import acd_sessions as HS
 import acd_setup as S
 import acd_watch as W
 
@@ -271,6 +275,8 @@ def rows_of(snap: Optional[D.Snapshot]) -> list[Row]:
     if any(getattr(o, "mount", None) is not None for o in (snap.others if snap else ())):
         rows.append(Row("mount", "Mounted session"))
     rows.append(Row("section:presence", SECTIONS[3], True))
+    if any(getattr(v, "home", None) is not None for v in agents):
+        rows.append(Row("home", HOME_ROW))       # one home session per agent: a read-only picture (acd_sessions.py)
     for key, name in D.PLACES:
         rows.append(Row(f"presence:{key}", PLACE_ROW.get(key, name)))
         if key == "tg_group":                   # the hand-added Telegram groups, one row each, right below it
@@ -362,6 +368,21 @@ def piece_cell(name: str, p: S.Piece, *, setting: str = "", fixed: str = "", mor
     return Cell(p.status, p.words, detail, setting=setting, fixed="" if setting else (fixed or FACT))
 
 
+# ---- one home session per agent (acd_sessions.py; brief 2026-11-25, card 2): a picture only ------------------------
+HOME_ROW = "Home session"
+HOME_FIXED = "a read-only picture; choosing a home and archiving strays is a later card"
+
+
+def home_cell(v: D.AgentView) -> Cell:
+    """The agent's home session: green its window and its Telegram private chat are on ONE session, red where the
+    Telegram chat (or the window) sits on a different one, yellow the window's session is not known, grey none."""
+    h = v.home
+    if h is None:
+        return Cell()
+    words, short = HS.cell_words(h)
+    return Cell(h.status, words, HS.detail(h), fixed=HOME_FIXED, short=short)
+
+
 def silent_cell(name: str, key: str) -> Cell:
     """An agent in the Voice Desk list with no voice (empty voice = silent): its voice rows say so and stay open to
     the same pick-lists as everyone else's."""
@@ -399,6 +420,8 @@ def names_cell(name: str, call_names: tuple, wiring: tuple, key: str) -> Cell:
 def agent_cell(row: Row, v: D.AgentView, speed_why: Optional[dict] = None, now: Optional[float] = None) -> Cell:
     """One agent's cell on one row: the light, the few words, the full story and what Enter does there."""
     key = row.key
+    if key == "home":                           # read from Hermes' own session files, not from the settings file
+        return home_cell(v)
     if v.error:
         if key == "model":
             return Cell(D.RED, "cannot be read", [v.error, "Nothing else can be shown for this agent until the "
