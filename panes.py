@@ -8,7 +8,8 @@ finger would do), and keeps out of the way until that window's voice chat is ove
 session answers, with its own memory, model and voice, at terminal speed.
 
 Everything goes through the herdr CLI: `pane list` (find the window by its title,
-"Hermes — <profile>"), `pane read` (the Hermes status bar says what voice mode is doing),
+"Hermes — <profile>", with or without a status prefix, else by its herdr label "Kylie (Assistant)"),
+`pane read` (the Hermes status bar says what voice mode is doing; several read sources, see SOURCES),
 `pane send-keys ctrl+b`, and `pane send-text "/voice on"` only when voice mode is off AND the
 input line is empty (never mixed into a half-typed draft).
 NEVER send ctrl+c: on an idle Hermes prompt it quits the session.
@@ -55,33 +56,169 @@ def _herdr(*args: str, timeout: float = 5.0) -> subprocess.CompletedProcess:
     return subprocess.run([S.HERDR_BIN, *args], capture_output=True, text=True, timeout=timeout)
 
 
-def find(profile: str) -> Optional[str]:
-    """The pane id of the open Hermes window for this profile, or None."""
+# A Hermes window's title is "Hermes — <profile>"; a status prefix ("✳ Hermes — assistant") or suffix may sit
+# around it. The profile is the whole word after the dash ("assistant" never matches "assistant2").
+_TITLE = re.compile(r"(?<![\w-])hermes\s+[—–-]+\s+([\w-]+)(?![\w-])", re.I)
+_find_notes: dict = {}           # profile -> what the last find() wants said (two windows matched), else ""
+
+
+def _titled(p: dict) -> list:
+    """The Hermes profiles a pane's title names (usually none or one)."""
+    titles = {str(p.get(k) or "").strip() for k in ("terminal_title_stripped", "terminal_title")}
+    return [m.lower() for t in titles for m in _TITLE.findall(t)]
+
+
+def _labelled(p: dict, profile: str) -> bool:
+    """Does the pane's own label name this agent? herdr labels look like "Kylie (Assistant)" or "Simba": the
+    agent's spoken name, optionally the profile in brackets."""
+    label = str(p.get("label") or "").strip().lower()
+    if not label:
+        return False
+    name, _, rest = label.partition("(")
+    display = str(S.HERMES_DISPLAY_NAMES.get(profile) or "").strip().lower()
+    return bool((display and name.strip() == display) or rest.rstrip(") ").strip() == profile.lower())
+
+
+def _other_agent(p: dict) -> bool:
+    """Does herdr say another agent (Claude, Codex, Antigravity) runs in this pane? The session report (Hermes'
+    herdr plugin says "hermes") is trusted; the bare agent field only for Claude and Codex, because it has called
+    a Hermes window "agy" before (AGENTS.md: the Orchestrator reported as agy)."""
+    sess = p.get("agent_session")
+    if isinstance(sess, dict) and sess.get("agent"):
+        return str(sess["agent"]).lower() != "hermes"
+    return str(p.get("agent") or "").lower() in ("claude", "codex")
+
+
+def find_all(profile: str) -> list:
+    """Every open pane that looks like this profile's Hermes window, best first: [(pane id, how)].
+
+    how: "title" (exactly "Hermes — <profile>"), "title+" (the same with a status prefix or suffix), "label"
+    (the herdr pane label names the agent, e.g. "Kylie (Assistant)": a re-titled window still matches). A pane
+    whose title names ANOTHER Hermes profile, or that runs another agent (Claude, Codex ...), never matches by
+    label. The Hermes Agents workspace goes first within a kind."""
     try:
         r = _herdr("pane", "list")
         panes = json.loads(r.stdout)["result"]["panes"]
     except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError):
+        return []
+    want, exact = profile.lower(), f"hermes — {profile}".lower()
+    hits = []
+    for p in panes:
+        if not isinstance(p, dict) or not p.get("pane_id"):
+            continue
+        titled = _titled(p)
+        title = str(p.get("terminal_title_stripped") or p.get("terminal_title") or "").strip().lower()
+        if title == exact:
+            hits.append((0, p, "title"))
+        elif want in titled:
+            hits.append((1, p, "title+"))
+        elif not titled and not _other_agent(p) and _labelled(p, profile):
+            hits.append((2, p, "label"))
+    hits.sort(key=lambda h: (h[0], h[1].get("workspace_id") != S.PANE_WORKSPACE))
+    return [(p["pane_id"], how) for _, p, how in hits]
+
+
+def find(profile: str) -> Optional[str]:
+    """The pane id of the open Hermes window for this profile, or None. When two panes match, the best is
+    used and find_note(profile) says which two (never two windows for one agent without saying so)."""
+    hits = find_all(profile)
+    _find_notes[profile] = ("" if len(hits) < 2 else
+                            f"{len(hits)} windows look like {profile}'s: "
+                            + ", ".join(f"{pane} ({how})" for pane, how in hits) + f"; using {hits[0][0]}")
+    return hits[0][0] if hits else None
+
+
+def find_note(profile: str) -> str:
+    """What the last find(profile) wants said: "" or which windows matched twice."""
+    return _find_notes.get(profile, "")
+
+
+# Which herdr read sources to try, in order (2026-11-25: "hello Kylie" failed for every agent because "recent" came
+# back EMPTY for all five Hermes windows). Checked live and in a private herdr test session (herdr 0.8.2):
+#   recent / recent-unwrapped: the bottom of the terminal, even when Peter has scrolled up. `--lines N` counts the
+#                     terminal's blank bottom rows but prints none of them: the Hermes windows were 69 rows tall
+#                     with their input box and voice bar ~31 rows above the bottom, so 24 rows were all blank
+#                     (0 bytes) and 32 rows gave the stats row alone. EMPTY too while a program runs on the
+#                     terminal's alternate screen (a full-screen app);
+#   detection:        the bottom of the screen with the blank rows left out, also when scrolled up 45 rows, and it
+#                     shows the alternate screen (only the screen: no scrollback above it);
+#   visible:          what is on show: when scrolled up it is old text with no voice bar (that read as "voice off"
+#                     on 2026-11-17), so it is used only when herdr says the pane is not scrolled.
+# Every read asks for READ_PAD rows more than wanted and keeps the last wanted rows that are not blank, so a blank
+# bottom never hides the rows above the input box (heard_verdict needs the stop-phrase line ~12 rows up).
+SOURCES = ("recent", "detection", "recent-unwrapped", "visible")
+READ_PAD = 120                   # more than any blank bottom (a pane is at most this many rows taller than its text)
+_reads: dict = {}                # pane -> [(source, outcome)] of its last screen_tail()
+
+
+def _last_rows(out: str, lines: int) -> str:
+    """The last `lines` rows of a read, blank rows at the very bottom left out."""
+    rows = out.splitlines()
+    while rows and not _ANSI.sub("", rows[-1]).strip():
+        rows.pop()
+    return "\n".join(rows[-lines:]) + "\n" if rows else ""
+
+
+def _scrolled(pane: str) -> Optional[int]:
+    """Rows the pane is scrolled up from the bottom (0 = at the bottom); None if herdr cannot tell."""
+    try:
+        r = _herdr("pane", "get", pane)
+        scroll = json.loads(r.stdout)["result"]["pane"].get("scroll")
+    except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError, AttributeError):
         return None
-    want = f"hermes — {profile}".lower()
-    hits = [p for p in panes
-            if str(p.get("terminal_title_stripped") or p.get("terminal_title") or "").strip().lower() == want]
-    hits.sort(key=lambda p: p.get("workspace_id") != S.PANE_WORKSPACE)   # the Hermes Agents workspace first
-    return hits[0]["pane_id"] if hits else None
+    if not isinstance(scroll, dict) or not isinstance(scroll.get("offset_from_bottom"), int):
+        return None
+    return scroll["offset_from_bottom"]
+
+
+def _shows_bottom(out: str) -> bool:
+    """Does a read show the window's bottom: a drawn input box or a voice bar (not just scrollback)?"""
+    return state_of(_ANSI.sub("", out)) not in ("unclear", "gone")
 
 
 def screen_tail(pane: str, lines: int = 6, ansi: bool = False) -> Optional[str]:
-    """The bottom of the window, or None if herdr cannot read it (pane closed).
+    """The bottom of the window: "" if every source read empty, None if herdr cannot read it at all (pane closed).
 
-    Source "recent" is the bottom of the terminal whatever Peter is looking at. "visible" was the
-    scrolled viewport: with the window scrolled up to read a long answer it showed old text and no
-    status bar, which read as "voice off" (checked live 2026-11-17 on a pane scrolled 48 rows up:
-    visible showed its start-up banner, recent showed the prompt at the bottom)."""
-    args = ["pane", "read", pane, "--source", "recent", "--lines", str(lines)] + (["--format", "ansi"] if ansi else [])
-    try:
-        r = _herdr(*args)
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    return r.stdout if r.returncode == 0 else None
+    Tries SOURCES in order and returns the first read that shows the input box or voice bar; if none does, the
+    first read with any text (a shell, a half-drawn frame). Never depends on one herdr source: a newer herdr or
+    Herdr.app may fill them differently. read_report(pane) says afterwards what each source gave."""
+    fmt = ["--format", "ansi"] if ansi else []
+    tried, first = [], None
+    for src in SOURCES:
+        if src == "visible":
+            up = _scrolled(pane)
+            if up:                                  # scrolled up: visible is old text, not the bottom
+                tried.append((src, f"skipped (scrolled {up} rows up)"))
+                continue
+        try:
+            r = _herdr("pane", "read", pane, "--source", src, "--lines", str(lines + READ_PAD), *fmt)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            tried.append((src, f"failed ({type(exc).__name__})"))
+            continue
+        if r.returncode != 0:
+            tried.append((src, f"failed (exit {r.returncode})"))
+            continue
+        out = _last_rows(r.stdout or "", lines)
+        if not out.strip():
+            tried.append((src, "empty"))
+            continue
+        if _shows_bottom(out):
+            tried.append((src, "used"))
+            _reads[pane] = tried
+            return out
+        tried.append((src, "text, no input box"))
+        if first is None:
+            first = out
+    _reads[pane] = tried
+    if first is not None:
+        return first
+    return "" if any(o == "empty" for _, o in tried) else None
+
+
+def read_report(pane: str) -> str:
+    """Plain words for the log: what each read source gave on the last screen_tail() of this pane."""
+    tried = _reads.get(pane)
+    return ", ".join(f"{src}: {how}" for src, how in tried) if tried else "not read yet"
 
 
 def _is_rule(row: str) -> bool:

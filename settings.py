@@ -161,6 +161,9 @@ PANE_START_SEC = 3.0             # how long Ctrl+B may take to show "● REC" be
 PANE_END_POLLS = 3               # status-bar reads (one per 0.5 s tick) with no voice chat = it is over
 PANE_RETRY_SEC = 2.0             # window busy answering something typed: press Ctrl+B again this often
 PANE_GIVE_UP_SEC = 300           # still busy after this long: stop waiting, listen for a name again
+# 2026-11-25 ("hello Kylie" broke for every agent): a window that cannot be read is read again once after
+# this long before Peter hears "I could not ..." (one empty herdr read is a hiccup, not a closed window).
+PANE_GONE_RETRY_SEC = 1.0
 # Peter 2026-11-10: "Hello Jarvis" after an end phrase felt like a dead end - the window sits
 # "voice-idle" between recordings (a narrow window's bar never says "Continuous"), and three idle
 # reads (1.5 s) ended the chat while he was about to talk. Voice-idle now ends it only once this

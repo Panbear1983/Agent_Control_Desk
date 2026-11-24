@@ -137,6 +137,7 @@ class Listener:
         self._hand_quiet = 0            # status-bar reads in a row with no voice chat in that window
         self._hand_hold = 0.0           # pending: do not press Ctrl+B again before this
         self._hand_since = 0.0          # pending since (give up after PANE_GIVE_UP_SEC)
+        self._hand_gone = False         # pending: the last Ctrl+B try found the window unreadable (one retry)
         self._hand_active_at = 0.0      # her last recording / transcribing / reply (voice-idle grace from here)
         self._hand_off_seen = False     # voice went off (an end phrase) since she was last active
         self._held: Optional[_Held] = None   # words heard since her recording stopped, waiting for her verdict
@@ -443,6 +444,9 @@ class Listener:
         self._on_the_line(target)
         self.brain.set_target(target)
         pane = self.panes.find(profile)
+        note = getattr(self.panes, "find_note", lambda _p: "")(profile)
+        if note:
+            log(f"switchboard: {name}: {note}")      # never two windows for one agent without saying so
         if pane is None:
             log(f"switchboard: no open window for {profile}")
             self.speak(f"{name}'s window is not open.", after="asleep")
@@ -459,6 +463,13 @@ class Listener:
             log(f"switchboard: {name}: question with the name not passed on ({rest[:60]!r})")
             self.speak(f"{name} is listening, say that again after the beep.")
         result = self.panes.start(pane)
+        if result == "gone":
+            # 2026-11-25: one unreadable read is not a closed window. Look again once, a second later (the
+            # window may also have a new pane id), before Peter hears that it could not be started.
+            log(f"switchboard: {name} ({pane}) could not be read ({self._read_report(pane)}); trying once more")
+            time.sleep(S.PANE_GONE_RETRY_SEC)
+            pane = self.panes.find(profile) or pane
+            result = self.panes.start(pane)
         self._hand_state = ""
         self._hand_active_at, self._hand_off_seen = self.clock(), False
         self._held, self._held_spent = None, False
@@ -469,15 +480,22 @@ class Listener:
             return "handed"
         if result == "busy":                       # she is mid-answer to something typed: open it when she is done
             self.handed, self._hand_pending = pane, True
+            self._hand_gone = False
             self._hand_hold = self.clock() + S.PANE_RETRY_SEC
             self._hand_since = self.clock()
             log(f"switchboard: {name} ({pane}) is busy; mic opens when she is done")
             self.settle()
             return "handed"
-        log(f"switchboard: {name} ({pane}) would not start voice ({result})")
+        log(f"switchboard: {name} ({pane}) would not start voice ({result})"
+            + (f"; read sources: {self._read_report(pane)}" if result == "gone" else ""))
         self.speak(self._no_start_line(name, result), after="asleep")
         self.settle()
         return "no-window"
+
+    def _read_report(self, pane: str) -> str:
+        """What each herdr read source gave for this window (panes.read_report); a stand-in may have none."""
+        report = getattr(self.panes, "read_report", None)
+        return report(pane) if report else "no read report"
 
     @staticmethod
     def _no_start_line(name: str, result: str) -> str:
@@ -486,6 +504,8 @@ class Listener:
             return f"{name}'s window has unsent typing, so I left it alone."
         if result == "mic-stuck":
             return f"{name}'s microphone is stuck. That window needs voice switched off and on again."
+        if result == "gone":
+            return f"I could not read {name}'s window, so I could not start {name}'s microphone."
         return f"I could not start {name}'s microphone."
 
     def _watch_hand(self) -> None:
@@ -504,13 +524,20 @@ class Listener:
                 return self._take_back("window stayed busy")
             self._hand_hold = self.clock() + S.PANE_RETRY_SEC
             result = self.panes.start(pane, wait_sec=1.0)
+            if result == "gone" and not self._hand_gone:
+                # one unreadable read is a hiccup: read again at the next retry (PANE_RETRY_SEC, >= 1 s) first
+                self._hand_gone = True
+                log(f"switchboard: {pane} could not be read ({self._read_report(pane)}); trying once more")
+                return
+            self._hand_gone = False
             if result == "started":
                 self._hand_pending, self._hand_quiet = False, 0
                 self._hand_active_at, self._hand_off_seen = self.clock(), False
                 log(f"switchboard: {pane} is listening")
             elif result in ("gone", "no-voice", "draft", "no-rec", "mic-stuck"):
-                if result in ("no-rec", "mic-stuck"):     # say it, never a silent "listening" that is not
-                    log(f"switchboard: {pane} would not start voice ({result})")
+                if result in ("no-rec", "mic-stuck", "gone"):     # say it, never a silent "listening" that is not
+                    log(f"switchboard: {pane} would not start voice ({result})"
+                        + (f"; read sources: {self._read_report(pane)}" if result == "gone" else ""))
                     self.speak(self._no_start_line(self.brain.name(self.brain.target()), result))
                 self._take_back(f"window {result}")
             return                                 # busy: try again in PANE_RETRY_SEC
