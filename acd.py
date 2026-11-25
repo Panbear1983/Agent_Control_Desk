@@ -10,6 +10,8 @@ green its window is open, yellow mounted but not open (voice then says so and st
 The "Home session" row (acd_sessions.py, READ ONLY) shows, per Hermes agent, the session its terminal window is in
 (voice types into that window), whether its Telegram private chat is on that same session, and how many other saved
 sessions ("strays") it has: red where Telegram or the window sits on a different session. No key changes a session.
+w opens the session wiring view (acd_wiring.py): every agent's open sessions and voice -> window pane -> session. The
+top strip carries the voice check's red lines (acd_voicewatch.py, a launchd job; the desk only reads its file).
 Every cell starts with a light: green live everywhere, yellow saved but waiting on a restart or a fresh chat,
 blue a temporary override, red failed or changed behind the desk's back, grey off or not applicable.
 
@@ -1843,6 +1845,56 @@ class ListenerPopup(ModalScreen[None]):
         self.dismiss(None)
 
 
+WIRING_KEYS = "i full session ids on / off     up / down scroll     Esc closes"
+WIRING_STYLE = {"title": "bold", "head": "bold", "dim": DIM, "": ""}
+
+
+def wiring_text(snap: Optional[D.Snapshot], full: bool = False) -> Text:
+    """The session wiring view as one Text (acd_wiring.lines): read-only, nothing in it is a switch."""
+    if snap is None:
+        return Text("nothing read yet", style=DIM)
+    import acd_wiring
+    out = []
+    for kind, words in acd_wiring.lines(snap, full):
+        if kind in COLOUR:                       # a light: the square, then the words (red words stay red)
+            body = words.lstrip()
+            t = Text(words[:len(words) - len(body)])
+            t.append(MARK + " ", style=COLOUR[kind])
+            t.append(body, style=COLOUR[kind] if kind == D.RED else "")
+            out.append(t)
+        else:
+            out.append(Text(words, style=WIRING_STYLE.get(kind, "")))
+    return join(out)
+
+
+class WiringPopup(ModalScreen[None]):
+    """w: every Hermes agent's open sessions and what is wired to which (voice -> window pane -> session, Telegram),
+    with the voice check's word on each window. A picture only: no key here changes a session or a setting."""
+    CSS = _POPUP_CSS.format(name="WiringPopup") + "#box { width: 150; } #box-body { height: auto; max-height: 40; }"
+    BINDINGS = [Binding("escape", "close", "close"), Binding("i", "ids", "full ids"),
+                Binding("down", "scroll(1)", show=False), Binding("up", "scroll(-1)", show=False)]
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.full = False
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="box"):
+            with VerticalScroll(id="box-body"):
+                yield Static(wiring_text(self.app.snapshot), id="box-text")
+            yield Static(WIRING_KEYS, id="box-keys")
+
+    def action_ids(self) -> None:
+        self.full = not self.full
+        self.query_one("#box-text", Static).update(wiring_text(self.app.snapshot, self.full))
+
+    def action_scroll(self, by: int) -> None:
+        self.query_one("#box-body", VerticalScroll).scroll_relative(y=by * 3, animate=False)
+
+    def action_close(self) -> None:
+        self.dismiss(None)
+
+
 def results_text(results: list[E.Result]) -> tuple[str, Text]:
     """(title, body) for what a save did, or would do."""
     dry = any(r.dry for r in results)
@@ -1880,13 +1932,14 @@ _SHARED_KEYS = [Binding("t", "app.voice_test", "voice test", show=False),
                 Binding("c", "app.check_again", "read again", show=False), Binding("q", "app.quit", "close", show=False),
                 Binding("g", "app.add_group", "add a Telegram group row", show=False),
                 Binding("u", "app.undo", "undo", show=False), Binding("r", "app.restart_review", "restart", show=False),
-                Binding("p", "app.pause_watcher", "pause the watcher", show=False)]
+                Binding("p", "app.pause_watcher", "pause the watcher", show=False),
+                Binding("w", "app.wiring", "session wiring", show=False)]
 
 # The letters are shown the way they are typed: plain lower-case keys, no Shift. Shown item by item, so a narrow
 # window breaks the line between two keys and never cuts one off.
 TABLE_KEYS = ("arrows move cell to cell", "Enter open the choices (on a row's name: for every agent)",
-              "s standard ladder", "t voice test", "l listener", "n add", "d remove", "g add Telegram group",
-              "u undo", "r restart review", "p pause watcher", "c read again", "q close")
+              "s standard ladder", "t voice test", "l listener", "w session wiring", "n add", "d remove",
+              "g add Telegram group", "u undo", "r restart review", "p pause watcher", "c read again", "q close")
 EDGE_WORDS = {"down": "that is the last row: nothing is below it", "up": "that is the first row: nothing is above it",
               "left": "that is the first column: the row names", "right": "that is the last column"}
 LABEL_WIDTH = 28
@@ -3865,6 +3918,10 @@ class Desk(App):
     def action_listener(self) -> None:
         """l: the voice line: what the listener is doing, and its controls."""
         self.push_screen(ListenerPopup())
+
+    def action_wiring(self) -> None:
+        """w: the session wiring view (acd_wiring.py): every agent's open sessions, and voice -> window -> session."""
+        self.push_screen(WiringPopup())
 
     def listener_order(self, action: str) -> None:
         edit, svc = self.edit, self.listener_svc

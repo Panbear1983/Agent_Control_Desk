@@ -120,6 +120,22 @@ read the whole team at a glance, and Enter on a cell opens a small menu of the c
   session comes from Hermes' own record of its live terminal chat, and no key changes anything. The full list,
   with the strays the desk *would* archive (soft-hide, never delete; a later step, only with your yes):
   `.venv/bin/python acd_sessions.py`.
+- **Session wiring (w).** One box per Hermes agent: the sessions still open (title, short id; `i` shows the full
+  ids), which one the window holds, which one Telegram's private chat and the groups use, and where voice goes:
+  `voice -> window wH:pT (voice on, waiting) -> session local-1a2b3c4d… "<title>"`, with "read at hh:mm". It also says
+  where voice *reaches* each agent: `window` (today, the default) or `background` (a design, switched on for no one:
+  only when the window is closed or unreadable, the home session is resumed headless with
+  `hermes chat -r <id> -Q`; when another window holds that session Hermes refuses, and voice says "Kylie's session
+  is open in a window I cannot read"). See `voice_reach.py`; the setting would live in `~/.voice_desk/voice_reach.json`.
+  Read-only: nothing in the box changes a session or a setting.
+- **The voice check.** `acd_voicewatch.py --once` looks, read-only, at every agent voice can wake: is its window
+  open and readable, what its voice bar says, the last "hello <agent>" in the listener's log and how long the
+  window took to record, whether the listener runs and which microphone it hears. It writes
+  `~/.voice_desk/voicewatch.json` (never the repo); the desk only reads that file. Red on the desk's top strip when
+  a window cannot be read, the last 3 hellos since the listener started all failed, or the listener is not running,
+  with ONE macOS notification per failure streak. `./install_voicewatch.sh` makes it a launchd job (once a minute;
+  `--print` shows the job, `--remove` takes it away). Until it is installed the strip says, in yellow, that the
+  check is not running.
 
 ```bash
 ./acd.sh            # look, and try changes as dry runs

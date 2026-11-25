@@ -164,6 +164,8 @@ class Paths:
     windows: Optional[Callable] = None     # () -> the profiles with an open Hermes window, or why herdr could not be asked
     groups: Optional[Path] = None          # the desk's own Telegram group rows (acd_groups.py), read-only here
     homes: Optional[Callable] = None       # (profiles, names, now) -> profile -> acd_sessions.HomeView (read-only)
+    voicewatch: Optional[Callable] = None  # (now) -> acd_voicewatch.WatchView: the last voice check's file (read-only)
+    reach: Optional[Callable] = None       # () -> profile -> "window" / "background" (voice_reach.py; shown only)
 
     @classmethod
     def default(cls) -> "Paths":
@@ -178,7 +180,28 @@ class Paths:
             team_room_code=Path(env("ACD_TEAM_ROOM_CODE", HOME / "GitHub/Team_Room/team_room.py")),
             grid=_grid_default(), lights=_lights_default(), mounts=_mounts_default(),
             voice_check=_voice_check_default(), windows=_windows_default(), groups=_groups_default(),
-            homes=_homes_default())
+            homes=_homes_default(), voicewatch=_voicewatch_default(), reach=_reach_default())
+
+
+def _voicewatch_default() -> Optional[Callable]:
+    """The voice check (acd_voicewatch.py, a launchd job once a minute) writes ~/.voice_desk/voicewatch.json; the desk
+    only READS that file. It never runs the check itself: no herdr read, no notification from here."""
+    try:
+        import acd_voicewatch
+        path = Path(os.environ.get("ACD_VOICEWATCH_FILE") or acd_voicewatch.default_path())
+        return lambda now: acd_voicewatch.view(path, now)
+    except Exception:                               # noqa: BLE001  the desk still opens without it
+        return None
+
+
+def _reach_default() -> Optional[Callable]:
+    """Where voice reaches each agent (voice_reach.py): ~/.voice_desk/voice_reach.json, read-only; no file = window."""
+    try:
+        import voice_reach
+        path = voice_reach.setting_path()
+        return lambda: voice_reach.read_modes(path)
+    except Exception:                               # noqa: BLE001
+        return None
 
 
 def _homes_default() -> Optional[Callable]:
@@ -939,6 +962,8 @@ class Snapshot:
     allowance_read: bool = False                      # the usage check has been run at least once
     voice_check: Optional[VoiceCheck] = None          # `voicecfg check`: None = not checked
     groups: tuple = ()                                # GroupView rows: the hand-added Telegram groups (acd_groups.py)
+    voicewatch: Any = None                            # acd_voicewatch.WatchView: the last voice check (None = not read)
+    reach: dict = field(default_factory=dict)         # profile -> where voice reaches it (voice_reach.py), shown only
 
 
 @dataclass(frozen=True)
@@ -1582,13 +1607,26 @@ def collect(paths: Paths, reader: Optional[LogReader] = None, yaml_loader: Calla
         room = f"{lead} leads the Team Room. {len(members['members'])} members saved{' ' + saved if saved else ''}."
     views_t = tuple(views)
     groups = group_views(paths, profiles, platforms, problems)
+    watchv: Any = None
+    if paths.voicewatch is not None:                # the voice check's last file: read only, never run from here
+        try:
+            watchv = paths.voicewatch(now)
+        except Exception as e:                      # noqa: BLE001  a failed look must never take the desk down
+            problems.append(f"the voice check's file could not be read ({type(e).__name__})")
+    reach: dict = {}
+    if paths.reach is not None:
+        try:
+            reach = dict(paths.reach() or {})
+        except Exception:                           # noqa: BLE001
+            reach = {}
     vcheck: Optional[VoiceCheck] = None
     if paths.voice_check is not None:
         try:
             vcheck = paths.voice_check()
         except Exception as e:                      # noqa: BLE001  a failed check must never take the desk down
             vcheck = VoiceCheck(None, error=str(e)[:120] or type(e).__name__)
-    return Snapshot(views_t, others, warnings(views_t, problems, desk, watch, lights, others=others, voice=vcheck),
+    return Snapshot(views_t, others, warnings(views_t, problems, desk, watch, lights, others=others, voice=vcheck,
+                                              voicewatch=watchv),
                     room, now,
                     tuple(problems),
                     waiting=tuple(desk.waiting), armed=desk.armed, last_change=desk.last_change,
@@ -1596,7 +1634,8 @@ def collect(paths: Paths, reader: Optional[LogReader] = None, yaml_loader: Calla
                     watch_mode=watch.mode if watch is not None else "",
                     watch_paused=bool(watch.paused) if watch is not None else False,
                     watch_notes=tuple(watch.notes) if watch is not None else (),
-                    lights=lights, allowance_read=usage is not None and bool(usage), voice_check=vcheck, groups=groups)
+                    lights=lights, allowance_read=usage is not None and bool(usage), voice_check=vcheck, groups=groups,
+                    voicewatch=watchv, reach=reach)
 
 
 def _count(n: int, one: str, many: str) -> str:
@@ -1605,9 +1644,13 @@ def _count(n: int, one: str, many: str) -> str:
 
 def warnings(views: tuple[AgentView, ...], problems: list[str] = (),
              desk: Optional[DeskRecord] = None, watch: Any = None, lights: tuple = (),
-             others: tuple = (), voice: Optional[VoiceCheck] = None) -> tuple[Warning, ...]:
+             others: tuple = (), voice: Optional[VoiceCheck] = None, voicewatch: Any = None) -> tuple[Warning, ...]:
     """The strip at the top. Real conditions only; when nothing is wrong it says so."""
     out = [Warning(RED, p) for p in problems]
+    if voicewatch is not None:                      # the voice check: a window unreadable, 3 failed hellos, no listener
+        import acd_voicewatch
+        red, yellow = acd_voicewatch.strip_lines(voicewatch)
+        out += [Warning(RED, x) for x in red] + [Warning(YELLOW, x) for x in yellow]
     drifted = [d for v in views for d in v.drifts]
     if drifted:
         who = sorted({d.name for d in drifted})
