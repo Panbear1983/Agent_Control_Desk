@@ -163,6 +163,7 @@ class Paths:
     voice_check: Optional[Callable] = None  # () -> VoiceCheck: `voicecfg check`, read-only (None = not checked)
     windows: Optional[Callable] = None     # () -> the profiles with an open Hermes window, or why herdr could not be asked
     groups: Optional[Path] = None          # the desk's own Telegram group rows (acd_groups.py), read-only here
+    homes: Optional[Callable] = None       # (profiles, names, now) -> profile -> acd_sessions.HomeView (read-only)
 
     @classmethod
     def default(cls) -> "Paths":
@@ -176,7 +177,21 @@ class Paths:
             gateway_state=Path(env("ACD_GATEWAY_STATE", HOME / ".hermes/gateway_state.json")),
             team_room_code=Path(env("ACD_TEAM_ROOM_CODE", HOME / "GitHub/Team_Room/team_room.py")),
             grid=_grid_default(), lights=_lights_default(), mounts=_mounts_default(),
-            voice_check=_voice_check_default(), windows=_windows_default(), groups=_groups_default())
+            voice_check=_voice_check_default(), windows=_windows_default(), groups=_groups_default(),
+            homes=_homes_default())
+
+
+def _homes_default() -> Optional[Callable]:
+    """One home session per agent (acd_sessions.py): Hermes' own session tables and routing, opened read-only, the
+    record of each agent's live terminal chat, ONE read-only `herdr pane list` and `ps`. Nothing is changed."""
+    try:
+        import acd_sessions
+        import settings as S
+        root = Path(os.environ.get("ACD_HERMES_HOME")
+                    or Path(os.environ.get("HERMES_PROFILES_DIR", HOME / ".hermes/profiles")).parent)
+        return acd_sessions.reader(root, S.HERDR_BIN)
+    except Exception:                               # noqa: BLE001  the desk still opens without the picture
+        return None
 
 
 def _groups_default() -> Optional[Path]:
@@ -733,6 +748,7 @@ class AgentView:
     setup: Any = None                                 # acd_setup.Setup: the set-up check (only for kind = "hermes")
     call_names: tuple = ()                            # what the voice line answers to (from the Voice Desk list)
     preview: bool = False                             # a dry run's would-be column (n on an unarmed desk): not saved
+    home: Any = None                                  # acd_sessions.HomeView: its home session picture (None = not read)
 
     @property
     def model_status(self) -> str:
@@ -1483,6 +1499,13 @@ def collect(paths: Paths, reader: Optional[LogReader] = None, yaml_loader: Calla
 
     profiles = discover_profiles(paths.profiles, rules)
     names = {p: display_name(p, agents_cfg, members) for p in profiles}
+    homes: dict = {}
+    if paths.homes is not None:                     # one home session per agent: a read-only picture
+        try:
+            homes = paths.homes(profiles, names, now) or {}
+        except Exception as e:                      # noqa: BLE001  a failed look must never take the desk down
+            problems.append(f"the home session picture could not be read ({type(e).__name__})")
+            homes = {}
     today = dt.date.fromtimestamp(now)
     views = []
     for profile in profiles:
@@ -1498,7 +1521,7 @@ def collect(paths: Paths, reader: Optional[LogReader] = None, yaml_loader: Calla
         except Exception as e:                     # noqa: BLE001  a bad file must never stop the desk
             views.append(AgentView(profile, name, role,
                                    error=f"the settings file could not be read: {str(e)[:120] or type(e).__name__}",
-                                   voice_key=keys.get(profile, ""), kind=kind))
+                                   voice_key=keys.get(profile, ""), kind=kind, home=homes.get(profile)))
             continue
         setup = None
         if listed_one and acd_setup.checked(listed_one.raw):
@@ -1531,7 +1554,7 @@ def collect(paths: Paths, reader: Optional[LogReader] = None, yaml_loader: Calla
             health=health, drifts=tuple(drifted.get(profile, ())),
             voice_places=places.get(keys.get(profile, ""), ()), effect=effects.get(profile),
             wiring=wiring.get(keys.get(profile, ""), ()), kind=kind, setup=setup,
-            call_names=tuple(listed_one.names) if listed_one else ()))
+            call_names=tuple(listed_one.names) if listed_one else (), home=homes.get(profile)))
 
     mounts: dict = {}
     if paths.mounts is not None:
