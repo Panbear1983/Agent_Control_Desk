@@ -114,6 +114,7 @@ class HomeView:
     strays: tuple = ()               # Stray
     held: tuple = ()                 # Held: in use elsewhere
     error: str = ""                  # the agent's own session table could not be read
+    window_panes: tuple = ()         # the herdr panes that look like its window (voice presses Ctrl+B in the first)
 
     @property
     def finished(self) -> tuple:
@@ -507,7 +508,8 @@ def view(profile: str, name: str, home_dir: Path, routes: list, board: tuple, ch
             strays.append(Stray(s, False, f"still open, last used {ago(s.last, now)}"))
     return HomeView(profile, name, home=home, home_why=home_why, window=window, window_session=win,
                     window_why=window_why, telegram=telegram, telegram_sessions=tg, telegram_why=telegram_why,
-                    groups=tuple(row(r[2]) for r in groups), strays=tuple(strays), held=tuple(held))
+                    groups=tuple(row(r[2]) for r in groups), strays=tuple(strays), held=tuple(held),
+                    window_panes=tuple(seen or ()))
 
 
 def views(root: Path, profiles: list, names: Optional[dict] = None, *, panes: Optional[Callable[[], list]] = None,
