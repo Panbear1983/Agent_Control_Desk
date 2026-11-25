@@ -14,6 +14,13 @@ the microphone open and only reacts to a sentence that starts with a name:
     "hey Claude, what time is it" -> one turn here, spoken back (no window to hand to)
     "mute" / "unmute"           -> ignores everything except "unmute" (or M in the dashboard)
 
+Voice to a closed window (voice_reach.py, brief 2026-11-25 card B; OFF by default): an agent whose "voice reaches"
+setting is "background" and whose window is not open, or cannot be read, gets Peter's words in its HOME session (the
+session its window last held), resumed headless; the answer is spoken in that agent's own voice and the line stays
+open for the next sentence. A readable window always wins. If Hermes refuses because a window holds the session,
+voice says "<name>'s session is open in a window I cannot read" and does nothing else. Every use is logged
+("voice reaches: ..." lines).
+
 VOICE_DESK_PANES=0 brings back the old one-shot Hermes turns. Everything is transcribed locally
 by whisper-server; only a sentence that starts with a name ever leaves the Mac.
 
@@ -50,6 +57,7 @@ import service
 import speechq
 import stt
 import tts
+import voice_reach
 import voices
 from brain import Brain, addressed
 
@@ -128,10 +136,12 @@ class Listener:
                  foreign=None, status: Optional[service.Status] = None,
                  clock: Callable[[], float] = time.monotonic,
                  chime: Callable[[str], None] = tts.chime,
-                 pane_api=None) -> None:
+                 pane_api=None, reach: Optional[voice_reach.Reach] = None) -> None:
         self.clock = clock
         self.chime = chime              # turn-taking tones (tests pass a recorder)
         self.panes = pane_api or panes  # the switchboard: find a herdr window, press Ctrl+B in it
+        self.reach = reach or voice_reach.Reach()   # "voice reaches": the setting, the home session, a background turn
+        self._bg: Optional[tuple[str, str]] = None  # (target, home session) while the open line goes to the background
         self.handed: Optional[str] = None   # pane id whose own voice chat has the conversation now
         self._hand_pending = False      # handed, but Ctrl+B not yet confirmed (a typed question is running)
         self._hand_quiet = 0            # status-bar reads in a row with no voice chat in that window
@@ -407,18 +417,35 @@ class Listener:
             return re.sub(re.escape(phrase), " ", text, flags=re.I).strip(" ,.;:!?-") or ""
         return None
 
-    def turn(self, text: str, target: str, last: bool = False) -> None:
+    def turn(self, text: str, target: str, last: bool = False, checked: bool = False) -> None:
+        """One turn, spoken back. While the line goes to an agent's home session in the background (voice reaches,
+        card B), the turn runs there instead of the brain, unless the agent's window can be read again (checked=True:
+        hand_off has just looked)."""
+        bg = self._bg if self._bg is not None and self._bg[0] == target else None
+        if self._bg is not None and bg is None:       # the line moved to someone else: background is over
+            self._bg = None
+        if bg is not None and not checked:
+            pane = self._window_now(target)
+            if pane is not None:                      # a readable window is open again: the window wins, never both
+                self._bg = None
+                log(f"voice reaches: {self.brain.name(target)}'s window is open again ({pane}); the window wins")
+                self.hand_off(target, text)
+                return
         self.status.update(heard=text, reply="", note="", turns=self.status.data.get("turns", 0) + 1)
         self.status.set_state("thinking")
-        log(f"turn -> {self.brain.name(target)}: {text[:80]!r}")
+        log(f"turn -> {self.brain.name(target)}: {text[:80]!r}" + (" (background)" if bg else ""))
         t0 = time.monotonic()
         try:
             tts.tick()
         except Exception:
             pass
         self._thinking = True
+        ok = True
         try:
-            reply = self.brain.ask(text, on_status=self._status_line, to=target)
+            if bg is not None:
+                reply, ok = self._background_turn(text, target, bg[1])
+            else:
+                reply = self.brain.ask(text, on_status=self._status_line, to=target)
         except Exception as exc:                      # keep listening whatever one turn does
             reply = f"I hit an error: {exc}"
         finally:
@@ -426,7 +453,14 @@ class Listener:
         self.status.update(reply=reply, note="", took=round(time.monotonic() - t0, 1))
         log(f"reply from {self.brain.name(target)} in {time.monotonic()-t0:.1f}s: {reply[:80]!r}")
         self.speak(tts.speakable(reply) or "I did not get an answer back.")
+        if not ok:                                    # refused or failed in the background: say it once, line closed
+            self._bg = None
+            self.follow_until = 0.0
+            self._in_conversation = False
+            self.settle()
+            return
         if last:                                      # the safe phrase came with this question: no open line
+            self._bg = None
             return
         # Peter 2026-10-21: keep the conversation open after every reply, so the back-and-forth needs
         # no name; the pop says "your turn", silence for CONVERSATION_SEC ends it (falling tone).
@@ -441,13 +475,19 @@ class Listener:
         Her own voice mode does the conversation; ours stays deaf until it ends."""
         name = self.brain.name(target)
         profile = target.split(":", 1)[1]
+        self._bg = None                          # every hail decides afresh: a readable window always wins
         self._on_the_line(target)
         self.brain.set_target(target)
         pane = self.panes.find(profile)
         note = getattr(self.panes, "find_note", lambda _p: "")(profile)
         if note:
             log(f"switchboard: {name}: {note}")      # never two windows for one agent without saying so
+        mode = self._reach_mode(profile)
         if pane is None:
+            if mode == voice_reach.BACKGROUND:
+                # not the plain "no open window" line: the voice check counts that one as a failed "hello"
+                log(f"switchboard: no open window for {profile}; voice reaches background")
+                return self._go_background(target, rest, "not open")
             log(f"switchboard: no open window for {profile}")
             self.speak(f"{name}'s window is not open.", after="asleep")
             self.follow_until = 0.0
@@ -459,9 +499,12 @@ class Listener:
         self.status.update(heard=rest or "", reply="", note=f"talking in {name}'s window", pane=pane)
         if rest:
             # Peter's spec: the name picks the window, then her own mic takes the question. A question
-            # glued to the name was heard only by us, so say so instead of silently losing it.
+            # glued to the name was heard only by us, so say so instead of silently losing it. With voice
+            # reaching the background, a window that cannot be read is not told to listen: the question then
+            # goes to the home session instead (card B).
             log(f"switchboard: {name}: question with the name not passed on ({rest[:60]!r})")
-            self.speak(f"{name} is listening, say that again after the beep.")
+            if mode != voice_reach.BACKGROUND or self._hand_look(pane)[0] != "gone":
+                self.speak(f"{name} is listening, say that again after the beep.")
         result = self._start_window(pane, name)
         if result == "gone":
             # 2026-11-25: one unreadable read is not a closed window. Look again once, a second later (the
@@ -488,9 +531,85 @@ class Listener:
             return "handed"
         log(f"switchboard: {name} ({pane}) would not start voice ({result})"
             + (f"; read sources: {self._read_report(pane)}" if result == "gone" else ""))
+        if result == "gone" and mode == voice_reach.BACKGROUND:
+            return self._go_background(target, rest, "unreadable")
         self.speak(self._no_start_line(name, result), after="asleep")
         self.settle()
         return "no-window"
+
+    # -- voice to a closed window (voice_reach.py, card B): the home session, resumed in the background --------------
+    def _reach_mode(self, profile: str) -> str:
+        """The agent's "voice reaches" setting; anything that cannot be read is "window" (today's behaviour)."""
+        try:
+            return self.reach.mode(profile)
+        except Exception as exc:                      # noqa: BLE001  a bad file never changes what voice does
+            log(f"voice reaches: the setting could not be read ({type(exc).__name__}); window only")
+            return voice_reach.WINDOW
+
+    def _window_now(self, target: str) -> Optional[str]:
+        """Is the agent's window open again and readable (between two background turns)? A failed look, or a window
+        that cannot be read, is no window: background goes on (Hermes refuses if that window holds the session)."""
+        try:
+            pane = self.panes.find(target.split(":", 1)[1])
+            if pane is None or self._hand_look(pane)[0] == "gone":
+                return None
+            return pane
+        except Exception:                             # noqa: BLE001
+            return None
+
+    def _go_background(self, target: str, rest: str, window: str) -> str:
+        """'hello <name>' found no window (or one that cannot be read) and voice reaches the background: the line
+        now goes to the agent's home session. With a question, it is asked at once; without, the line opens for
+        it. No home session recorded: say so, and nothing runs."""
+        name = self.brain.name(target)
+        profile = target.split(":", 1)[1]
+        try:
+            home = self.reach.home(profile)
+        except Exception as exc:                      # noqa: BLE001
+            log(f"voice reaches: {name}'s home session could not be read ({type(exc).__name__})")
+            home = ""
+        r = voice_reach.route(name, voice_reach.BACKGROUND, window, home)
+        self.follow_until = 0.0
+        self._in_conversation = False
+        if r.to != voice_reach.TO_BACKGROUND:
+            log(f"voice reaches: {name}: {r.why}; nothing was run")
+            where = "is not open" if window == "not open" else "cannot be read"
+            self.speak(f"{name}'s window {where}, and I do not know {name}'s home session yet.", after="asleep")
+            self.settle()
+            return "no-window"
+        self._bg = (target, r.session)
+        log(f"voice reaches: {name}'s window is {window}; background turns on home session "
+            f"{voice_reach.short(r.session)} ({profile})")
+        self.status.update(heard=rest or "", reply="", note=f"talking to {name}'s session in the background", pane="")
+        if rest:
+            self.turn(rest, target, checked=True)
+            return "background"
+        closed = "closed" if window == "not open" else "not readable"
+        self.speak(f"{name}'s window is {closed}. Go ahead, I will pass it on.", after="listening")
+        self.follow_until = self.clock() + S.FOLLOW_UP_SEC
+        self.settle()
+        return "background"
+
+    def _background_turn(self, text: str, target: str, session: str) -> tuple[str, bool]:
+        """ONE headless turn on the home session (voice_reach.background_turn): (what to say, went well). Never
+        retried, never moved to another session; every use is logged."""
+        name = self.brain.name(target)
+        profile = target.split(":", 1)[1]
+        t0 = time.monotonic()
+        try:
+            reply = self.reach.turn(profile, name, session, text)
+        except Exception as exc:                      # noqa: BLE001
+            reply = voice_reach.Reply(False, f"I could not reach {name}'s session.", detail=f"{type(exc).__name__}")
+        took = time.monotonic() - t0
+        if reply.ok:
+            log(f"voice reaches: {name} answered in the background on {voice_reach.short(session)} in {took:.1f}s")
+        elif reply.refused:
+            log(f"voice reaches: {name}'s session {voice_reach.short(session)} is held by another program; refused "
+                f"({reply.detail[:120]}); nothing else tried")
+        else:
+            log(f"voice reaches: {name}'s background turn on {voice_reach.short(session)} failed after {took:.1f}s "
+                f"({reply.detail[:120]})")
+        return reply.say, reply.ok
 
     def _start_window(self, pane: str, name: str) -> str:
         """panes.start(): ONE Ctrl+B, then a patient wait for the window to really record (2026-11-25: Kylie's

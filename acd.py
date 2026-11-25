@@ -10,7 +10,9 @@ green its window is open, yellow mounted but not open (voice then says so and st
 The "Home session" row (acd_sessions.py, READ ONLY) shows, per Hermes agent, the session its terminal window is in
 (voice types into that window), whether its Telegram private chat is on that same session, and how many other saved
 sessions ("strays") it has: red where Telegram or the window sits on a different session. No key changes a session.
-w opens the session wiring view (acd_wiring.py): every agent's open sessions and voice -> window pane -> session. The
+w opens the session wiring view (acd_wiring.py): every agent's open sessions and voice -> window pane -> session. In it,
+v sets where voice reaches an agent when its window is closed (acd_reach.py: window only, the default, or its home
+session in the background; asks first, dry run unless armed, u undoes it). The
 top strip carries the voice check's red lines (acd_voicewatch.py, a launchd job; the desk only reads its file).
 Every cell starts with a light: green live everywhere, yellow saved but waiting on a restart or a fresh chat,
 blue a temporary override, red failed or changed behind the desk's back, grey off or not applicable.
@@ -1872,7 +1874,8 @@ class ListenerPopup(ModalScreen[None]):
         self.dismiss(None)
 
 
-WIRING_KEYS = "i full session ids on / off     up / down scroll     Esc closes"
+WIRING_KEYS = ("v voice reaches (per agent: window only, or background when the window is closed)     "
+               "i full session ids on / off     up / down scroll     Esc closes")
 WIRING_STYLE = {"title": "bold", "head": "bold", "dim": DIM, "": ""}
 
 
@@ -1896,9 +1899,11 @@ def wiring_text(snap: Optional[D.Snapshot], full: bool = False) -> Text:
 
 class WiringPopup(ModalScreen[None]):
     """w: every Hermes agent's open sessions and what is wired to which (voice -> window pane -> session, Telegram),
-    with the voice check's word on each window. A picture only: no key here changes a session or a setting."""
+    with the voice check's word on each window. A picture, with ONE switch: v sets where voice reaches an agent when
+    its window is closed (acd_reach.py: armed only, confirm box, backup, read back, u undoes it; unarmed = dry run)."""
     CSS = _POPUP_CSS.format(name="WiringPopup") + "#box { width: 150; } #box-body { height: auto; max-height: 40; }"
     BINDINGS = [Binding("escape", "close", "close"), Binding("i", "ids", "full ids"),
+                Binding("v", "reach", "voice reaches"),
                 Binding("down", "scroll(1)", show=False), Binding("up", "scroll(-1)", show=False)]
 
     def __init__(self) -> None:
@@ -1911,9 +1916,22 @@ class WiringPopup(ModalScreen[None]):
                 yield Static(wiring_text(self.app.snapshot), id="box-text")
             yield Static(WIRING_KEYS, id="box-keys")
 
+    def redraw(self) -> None:
+        try:
+            self.query_one("#box-text", Static).update(wiring_text(self.app.snapshot, self.full))
+        except Exception:                                # noqa: BLE001  the box is closing
+            pass
+
+    def on_screen_resume(self) -> None:
+        """Back from the v boxes: the picture is drawn again from the newest read."""
+        self.redraw()
+
     def action_ids(self) -> None:
         self.full = not self.full
-        self.query_one("#box-text", Static).update(wiring_text(self.app.snapshot, self.full))
+        self.redraw()
+
+    def action_reach(self) -> None:
+        self.app.ask_voice_reach()
 
     def action_scroll(self, by: int) -> None:
         self.query_one("#box-body", VerticalScroll).scroll_relative(y=by * 3, animate=False)
@@ -2584,6 +2602,8 @@ class Desk(App):
                 screen.show(snap)
                 if self.land_on and screen.land(self.land_on):
                     self.land_on = ""
+            elif isinstance(screen, WiringPopup):        # an open wiring view shows the fresh read too (after v)
+                screen.redraw()
         if self.usage is not None and self.autostart and self.usage.due(self.usage_services()):
             self.read_usage_in_background()
         if self.autostart and not self.groups_asked and real_groups and self.telegram is not None:
@@ -3993,6 +4013,80 @@ class Desk(App):
     def action_wiring(self) -> None:
         """w: the session wiring view (acd_wiring.py): every agent's open sessions, and voice -> window -> session."""
         self.push_screen(WiringPopup())
+
+    # -- v in the wiring view: where voice reaches an agent when its window is closed (acd_reach.py, card B) ---------
+    def ask_voice_reach(self) -> None:
+        """Pick an agent voice wakes by name, then window only / background when the window is closed, in the usual
+        menu: today's choice marked, one confirm line that says exactly what changes (DRY RUN on an unarmed desk),
+        then the safe write (backup, read back) and u undoes it."""
+        import acd_reach
+        import settings as VSET
+        import voice_reach as VR
+        edit = self.edit
+        reach_file = getattr(edit, "reach", None)
+        homes_file = acd_reach.homes_file(edit)
+        if reach_file is None or homes_file is None:
+            self.push_screen(NoticePopup("Voice reaches", Text(
+                "This desk was not told where the voice reaches setting is kept, so nothing can be set from here.")))
+            return
+        modes = VR.read_modes(reach_file)
+        homes = VR.read_home_records(homes_file)
+        woken = dict(VSET.HERMES_DISPLAY_NAMES)
+        snap = self.snapshot
+        agents = [(v.profile, v.name) for v in (snap.agents if snap is not None else ()) if v.profile in woken]
+        if not agents:
+            self.push_screen(NoticePopup("Voice reaches", Text(
+                "No agent on this desk is woken by voice (\"hello <name>\"), so there is nothing to set.")))
+            return
+        rows = [(p, f"{n}: voice reaches {acd_reach.words(VR.mode_for(p, modes))} now") for p, n in agents]
+        named = dict(agents)
+
+        def picked(profile: Optional[str]) -> None:
+            if not profile:
+                return
+            spec = self.spec_reach(profile, named[profile], modes, homes)
+            self.push_screen(CellMenu(spec, None, dry=not self.is_armed),
+                             lambda token: self.run_jobs(spec.jobs(token)) if token is not None else None)
+
+        self.push_screen(PickPopup("Voice reaches: which agent?", rows,
+                                   note="Where \"hello <name>\" goes when that agent's window is closed. Off (window "
+                                        "only) by default; the next step shows exactly what changes and asks first."),
+                         picked)
+
+    def spec_reach(self, profile: str, name: str, modes: dict, homes: dict) -> Spec:
+        import acd_reach
+        import voice_reach as VR
+        edit = self.edit
+        now = VR.mode_for(profile, modes)
+        rec = homes.get(profile)
+        if rec:
+            when = dt.datetime.fromtimestamp(rec["seen_at"]).strftime("%-d %b %H:%M") if rec["seen_at"] else "?"
+            home = f"session {VR.short(rec['session'])}, the one {name}'s window was last seen on ({when})"
+        else:
+            home = (f"none recorded yet: the voice check records it once a minute while {name}'s window is open; "
+                    "until then voice says it does not know the home session and runs nothing")
+        options = [Opt(VR.WINDOW, "window only (as before)", now=now == VR.WINDOW,
+                       note="no window: voice says so"),
+                   Opt(VR.BACKGROUND, "background when the window is closed", now=now == VR.BACKGROUND)]
+
+        def describe(tok: str) -> list[str]:
+            if tok == VR.BACKGROUND:
+                return [f"Voice reaches {name}: background when the window is closed.",
+                        f"When \"hello {name}\" finds no window, or one that cannot be read, the listener resumes "
+                        f"{name}'s home session in the background with your words and speaks the answer in {name}'s "
+                        "own voice (one voice; if it fails, silence).",
+                        f"Home session: {home}.",
+                        "A window that can be read always comes first. If Hermes says the session is open in a window "
+                        "it cannot read, voice says so and tries nothing else.",
+                        f"Before: {acd_reach.words(now)}. u puts it back exactly."]
+            return [f"Voice reaches {name}: window only, as before.",
+                    f"With no window open, \"hello {name}\" says {name}'s window is not open; nothing runs in the "
+                    "background.",
+                    f"Before: {acd_reach.words(now)}. u puts it back exactly."]
+
+        return Spec(f"{name}: where voice reaches when the window is closed", options, describe,
+                    lambda tok: [lambda: acd_reach.set_mode(edit, profile, tok, name=name)],
+                    note=f"Home session now: {home}.", needs=acd_reach.NEEDS_REACH)
 
     # -- m: restart a window whose microphone is stuck (acd_micfix.py; brief 2026-11-25) -----------------------------
     def hands(self) -> Any:

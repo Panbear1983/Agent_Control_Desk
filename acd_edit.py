@@ -35,7 +35,9 @@ Every change is one line in history.jsonl (who, when, what, before, after), and 
 running it backwards through the same safe path.
 
 The session voice goes to for Claude, Gemini and Codex (the voice line's pin in ~/.voice_desk) is mounted and
-unmounted by acd_mount.py with the same armed gate, backup, read back, history and undo.
+unmounted by acd_mount.py with the same armed gate, backup, read back, history and undo. So is "voice reaches" (where
+"hello <name>" goes when that agent's window is closed: the window only, or its home session in the background),
+acd_reach.py.
 
 The desk never restarts anything. "Request a restart" only writes the request file the existing helper watches
 (gateway_guard/restart_helper.py), which restarts when no agent is mid-reply and no job is running.
@@ -99,7 +101,7 @@ NEEDS = {
                  "stay in the saved history.",
 }
 UNDOABLE = ("model", "effort", "backup", "ladder", "voice", "rule", "team_room", "voice_place", "agent", "mount",
-            "language", "tg_groups", "tg_group_mode")
+            "language", "tg_groups", "tg_group_mode", "voice_reach")
 _DESK_NOTE = re.compile(r"^[ \t]*# \d{4}-\d\d-\d\d " + re.escape(WHO) + r": ")
 
 
@@ -123,6 +125,7 @@ class EditPaths:
     grid: Any = None                        # the Voice Desk grid's own files (gridstate.Paths): the voice switches
     pins: Optional[Path] = None             # where the voice line keeps its mounted sessions (~/.voice_desk)
     herdr: Optional[str] = None             # herdr, asked (read-only) which terminal windows are open
+    reach: Optional[Path] = None            # the "voice reaches" setting the listener reads (acd_reach.py)
 
     @classmethod
     def default(cls, launcher_armed: bool = False) -> "EditPaths":
@@ -137,7 +140,8 @@ class EditPaths:
                    voice=vp, launcher_armed=launcher_armed, members=base.members,
                    team_room_cmd=Path(env("ACD_TEAM_ROOM_CMD", HOME / ".local/bin/team-room")),
                    gateway_state=base.gateway_state, grid=base.grid,
-                   pins=Path(env("ACD_PINS", S.STATE_DIR)), herdr=S.HERDR_BIN)
+                   pins=Path(env("ACD_PINS", S.STATE_DIR)), herdr=S.HERDR_BIN,
+                   reach=S.STATE_DIR / "voice_reach.json")     # the same file the listener reads (voice_reach.py)
 
     @property
     def armed_file(self) -> Path:
@@ -1634,6 +1638,9 @@ def undo(paths: EditPaths, *, now: Optional[_dt.datetime] = None, loader: Option
     if kind == "tg_group_mode":                           # one agent's voice mode in one Telegram group
         import acd_groups
         return acd_groups.undo_mode(last, paths, now=now)
+    if kind == "voice_reach":                             # where "hello <name>" goes when the window is closed
+        import acd_reach
+        return acd_reach.undo_mode(last, paths, now=now)
     if kind == "mount":                                   # the session voice goes to (Claude, Gemini, Codex)
         import acd_mount
         return acd_mount.undo_mount(last, paths, now=now)

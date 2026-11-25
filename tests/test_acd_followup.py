@@ -42,6 +42,7 @@ import acd_data as D  # noqa: E402
 import acd_edit as E  # noqa: E402
 import acd_groups as TG  # noqa: E402
 import acd_mount as M  # noqa: E402
+import acd_reach as AR  # noqa: E402
 import acd_parity as P  # noqa: E402
 import gridstate as G  # noqa: E402
 import voicecfg  # noqa: E402
@@ -388,7 +389,7 @@ def armed_changes(w, room) -> dict:
     gid = "-1001000000021"
     pins = w.root / "pins"
     pins.mkdir(exist_ok=True)
-    w.edit = dataclasses.replace(w.edit, pins=pins)
+    w.edit = dataclasses.replace(w.edit, pins=pins, reach=pins / "voice_reach.json")
     steps = {
         "model": lambda: E.change_model("assistant", "claude-sonnet-5-5", w.edit, loader=L, now=WHEN),
         "effort": lambda: E.change_effort("assistant", "high", w.edit, loader=L, now=WHEN),
@@ -403,6 +404,7 @@ def armed_changes(w, room) -> dict:
         "tg_groups": lambda: TG.add_group(w.edit, gid, "Family", {"orchestrator": True}, now=WHEN),
         "tg_group_mode": lambda: TG.set_mode(w.edit, gid, "orchestrator", G.ALWAYS, now=WHEN),
         "mount": lambda: M.mount(w.edit, "claude", "aaaaaaaa-1111-4111-8111-111111111111", now=WHEN),
+        "voice_reach": lambda: AR.set_mode(w.edit, "assistant", "background", name="Kylie", now=WHEN),
         "team_room": lambda: E.set_team_room("assistant", False, w.edit, runner=room, now=WHEN, loader=L),
     }
     return {kind: step for kind, step in steps.items()}
