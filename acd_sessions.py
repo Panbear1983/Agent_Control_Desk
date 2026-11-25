@@ -4,14 +4,26 @@ Peter wants ONE conversation per agent, shared by its terminal window, voice and
 each window is its own fresh session and Telegram is separate. This module only LOOKS: for every Hermes agent it
 reads which session its open window is in, which session each Telegram private chat uses, and how many other
 saved sessions exist (and which of those look finished). Nothing here archives, deletes, pins, hands off or sends
-anything: every database is opened read-only, and the only commands run are `herdr pane list` and `ps`.
+anything: every database is opened read-only, and the only commands run are `herdr pane list`, `herdr pane
+process-info` (which program runs in a window pane) and `ps`.
 
 Where each fact comes from (checked live 2026-11-25, Hermes v0.23):
   the window's session   Hermes' own record of its live terminal chats, <profile>/runtime/active_sessions.json
                          (pid, start time, session), then the terminal's own note of the session it is on now,
                          <profile>/terminal-sessions/tty-dev-<tty> (Hermes rewrites it on /new, /resume and
                          compression). herdr's per-pane session report is NOT used: it named a session that does
-                         not exist for Kylie's window and Kylie's session for Wanna Buffet's window.
+                         not exist for Kylie's window and Kylie's session for Wanna Buffet's window (the herdr plugin
+                         reports from whatever process runs its hook, so a run started from inside a window can
+                         report its own session for that window's pane).
+  which chat is the window  (brief 2026-11-25 red boxes, card A) a profile can have more than one live terminal chat:
+                         the window, plus a one-shot run of the same profile (Kylie's own test run) or a headless one.
+                         herdr's `pane process-info` names the program running in each window pane (its process
+                         group and its pids, and the shell whose tty is the pane's); the chat whose pid is that
+                         program, or whose tty is the pane's, IS the window. Every other live chat is "another
+                         terminal chat is open on it" and never makes the window unknown. A chat with no terminal
+                         at all (tty "??") is never the window. With herdr readable and no window pane for the
+                         profile, no chat is taken for the window (a one-shot run is not a window). Only two real
+                         windows (two panes, each running its own chat) leave it unknown, and the desk says so.
   voice                  types into that same window (live_session.HermesLiveBrain), so it is on the window's session.
   Telegram               the gateway's routing table, gateway_routing in ~/.hermes/state.db (the default store; rows
                          under another, older scope are leftovers and are not read), keys
@@ -49,6 +61,8 @@ CRUMB_SLACK = 60                 # a terminal note written this long before its 
 PS_TIMEOUT = 5
 
 ATTACHED, SEPARATE, NOT_OPEN, UNKNOWN, NO_DM = "attached", "separate", "not open", "unknown", "no private chat"
+NOT_COMPARED = "not compared"    # Telegram: a private chat exists, but with no home known it is not compared with one
+NO_TTY = ("", "??")              # ps's word for a program with no terminal: a headless run, never a window
 
 END_WORDS = {
     "cli_close": "its window was closed",
@@ -310,6 +324,10 @@ def read_chats(home: Path, procs: Callable[[list], dict]) -> list:
         return []
     entries = [e for e in (entries or []) if isinstance(e, dict) and str(e.get("surface") or "") in TERMINAL_SURFACES]
     alive = procs([int(e["pid"]) for e in entries if str(e.get("pid", "")).isdigit()]) if entries else {}
+    # the terminal's note is kept per terminal: when two live chats share one (a one-shot run started inside the
+    # window), the note may be either one's, so neither takes it (card A, 2026-11-25)
+    shared = [t for t, _ in alive.values() if t and t != "??"]
+    shared = {t for t in shared if shared.count(t) > 1}
     out = []
     for e in entries:
         try:
@@ -325,7 +343,7 @@ def read_chats(home: Path, procs: Callable[[list], dict]) -> list:
             continue                                 # the pid was reused by another program
         sid = str((e.get("metadata") or {}).get("live_session_id") or e.get("session_id") or "")
         how = "Hermes' own record of its open terminal chat"
-        if tty and tty != "??":
+        if tty and tty != "??" and tty not in shared:
             crumb = home / "terminal-sessions" / ("tty-" + re.sub(r"[^A-Za-z0-9._-]", "-", f"dev/{tty}"))
             try:
                 note = json.loads(crumb.read_text(encoding="utf-8"))
@@ -373,6 +391,67 @@ def herdr_reader(herdr: Optional[str]) -> Callable[[], list]:
     return read
 
 
+@dataclass(frozen=True)
+class PaneProc:
+    """Which program runs in one herdr pane: its foreground process group, the pids in it, and the pane's tty."""
+    pane: str
+    group: int = 0                   # the foreground process group (the program the pane is running)
+    pids: frozenset = frozenset()    # every pid in that group
+    tty: str = ""                    # the pane's terminal, from its shell (empty = not known)
+
+
+def herdr_proc_reader(herdr: Optional[str]) -> Callable[[str], dict]:
+    """pane id -> herdr's own `pane process-info` answer (read-only). Raises RuntimeError in plain words."""
+    def read(pane: str) -> dict:
+        if not herdr:
+            raise RuntimeError("herdr is not known to the desk")
+        import acd_mount
+        try:
+            p = subprocess.run([str(herdr), "pane", "process-info", "--pane", pane], capture_output=True, text=True,
+                               timeout=acd_mount.HERDR_TIMEOUT)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise RuntimeError(f"herdr could not be asked ({type(exc).__name__})") from exc
+        if p.returncode:
+            raise RuntimeError("herdr could not say what runs in " + pane)
+        try:
+            return dict(json.loads(p.stdout)["result"]["process_info"])
+        except (ValueError, KeyError, TypeError) as exc:
+            raise RuntimeError("herdr's answer could not be read") from exc
+    return read
+
+
+def pane_proc(pane: str, info: dict, procs: Callable[[list], dict]) -> PaneProc:
+    """herdr's process-info answer as a PaneProc; the pane's tty comes from its shell, through the same `ps`."""
+    def num(x: Any) -> int:
+        try:
+            return int(x)
+        except (TypeError, ValueError):
+            return 0
+    group = num(info.get("foreground_process_group_id"))
+    pids = {num(x.get("pid")) for x in (info.get("foreground_processes") or []) if isinstance(x, dict)}
+    pids = frozenset(p for p in pids | {group} if p)
+    shell, tty = num(info.get("shell_pid")), ""
+    if shell:
+        got = procs([shell]).get(shell)
+        if got and got[0] not in NO_TTY:
+            tty = got[0]
+    return PaneProc(pane, group, pids, tty)
+
+
+def the_window(chats: list, proc: PaneProc) -> tuple[Optional["Chat"], str]:
+    """(the live chat that IS this pane's program, how it is known), or (None, why not). The program the pane runs
+    (its process group) first, then any pid in that group, then the pane's tty; a chat with no terminal never."""
+    termed = [c for c in chats if c.tty not in NO_TTY]
+    for pick, how in (([c for c in termed if proc.group and c.pid == proc.group], "it is the program the pane runs"),
+                      ([c for c in termed if c.pid in proc.pids], "it runs in the pane"),
+                      ([c for c in termed if proc.tty and c.tty == proc.tty], "it is on the pane's terminal")):
+        if len(pick) == 1:
+            return pick[0], how
+        if len(pick) > 1:
+            return None, f"{len(pick)} terminal chats run in it"
+    return None, "none of the live terminal chats runs in it"
+
+
 def window_panes(panes: list, profile: str) -> list:
     """The herdr panes that look like this profile's Hermes window: the rule voice uses (panes.find_all: "Hermes —
     <profile>" with or without a status mark, else the pane's own label), except that a pane herdr says runs another
@@ -392,8 +471,9 @@ def window_panes(panes: list, profile: str) -> list:
 
 # ---- the picture --------------------------------------------------------------------------------------------------
 def view(profile: str, name: str, home_dir: Path, routes: list, board: tuple, chats: list, panes: Any,
-         now: float) -> HomeView:
-    """One agent's picture. panes: the herdr pane list, or a sentence why herdr could not be asked."""
+         now: float, pane_procs: Optional[Callable[[str], PaneProc]] = None) -> HomeView:
+    """One agent's picture. panes: the herdr pane list, or a sentence why herdr could not be asked. pane_procs: pane
+    id -> PaneProc (which program runs in it; raises when herdr cannot say), or None when not asked."""
     dm = sorted((r for r in routes if r[0] == profile and r[1] == "dm"), key=lambda r: -r[3])
     groups = [r for r in routes if r[0] == profile and r[1] == "group"]
     ids = tuple({c.session for c in chats} | {r[2] for r in dm} | {r[2] for r in groups})
@@ -407,22 +487,50 @@ def view(profile: str, name: str, home_dir: Path, routes: list, board: tuple, ch
     def row(sid: str) -> Saved:
         return saved.get(sid) or Saved(sid, "", title=f"a session Hermes has no row for yet ({sid[:12]}…)")
 
-    # -- the window
+    # -- the window: the live terminal chat that IS the program in the agent's herdr window
     seen = window_panes(panes, profile) if isinstance(panes, list) else None
     where = (f"herdr window {', '.join(seen)}" if seen else "") if seen is not None else ""
+    termed = [c for c in chats if c.tty not in NO_TTY]          # a chat with no terminal is never the window
+    found, unread = [], []                                      # [(pane, Chat, how)], panes herdr could not describe
+    if seen and chats and pane_procs is not None:
+        for pane in seen:
+            try:
+                proc = pane_procs(pane)
+            except Exception:                                   # noqa: BLE001  then Hermes' record alone decides
+                unread.append(pane)
+                continue
+            chat, how = the_window(chats, proc)
+            if chat is not None:
+                found.append((pane, chat, how))
+    asked = bool(seen and chats and pane_procs is not None and not unread)
     win: Optional[Saved] = None
-    if len(chats) == 1:
-        win, chat = row(chats[0].session), chats[0]
-        window_why = f"{name}'s window is on \"{win.name()}\": {chat.how}" + (f" ({where})" if where else "")
-        if seen == []:
-            window_why += "; herdr shows no window titled for this agent, so this terminal chat runs outside herdr"
-        elif seen is None:
-            window_why += f"; herdr could not be asked ({panes})"
-        window = ATTACHED
-    elif len(chats) > 1:
+    chat = None
+    if len(found) == 1:
+        pane, chat, how = found[0]
+        win, window = row(chat.session), ATTACHED
+        window_why = f"{name}'s window ({pane}) is on \"{win.name()}\": {how}; {chat.how}"
+    elif len(found) > 1:
         window = UNKNOWN
-        window_why = (f"{len(chats)} terminal chats of {name} are open, so the desk cannot tell which one is the "
-                      "window (it does not guess)")
+        window_why = (f"{len(found)} windows of {name} are open, each on its own session ("
+                      + "; ".join(f"{p} on \"{row(c.session).name()}\"" for p, c, _ in found)
+                      + "), so the desk cannot tell which one voice lands in (it does not guess)")
+    elif asked:
+        window = UNKNOWN
+        window_why = (f"{name}'s window is open ({where}), but none of the {len(chats)} live terminal "
+                      f"chat{'s' if len(chats) != 1 else ''} of {name} runs in it, so its session is not known")
+    elif seen == []:
+        window = NOT_OPEN
+        window_why = f"{name} has no terminal window open"
+    elif len(termed) == 1:                                      # herdr could not say what runs in the window
+        chat = termed[0]
+        win, window = row(chat.session), ATTACHED
+        window_why = f"{name}'s window is on \"{win.name()}\": {chat.how}" + (f" ({where})" if where else "")
+        if seen is None:
+            window_why += f"; herdr could not be asked ({panes})"
+    elif len(termed) > 1:
+        window = UNKNOWN
+        window_why = (f"{len(termed)} terminal chats of {name} are open and the desk could not see which one runs in "
+                      "the window, so it cannot tell which one is the window (it does not guess)")
     elif seen:
         window = UNKNOWN
         window_why = (f"{name}'s window is open ({where}), but Hermes has no record of a live terminal chat for this "
@@ -431,6 +539,13 @@ def view(profile: str, name: str, home_dir: Path, routes: list, board: tuple, ch
         window = NOT_OPEN
         window_why = f"{name} has no terminal window open" + (f" (herdr could not be asked: {panes})"
                                                               if seen is None else "")
+    others = [c for c in chats if chat is None or c.pid != chat.pid]
+    if others and window in (ATTACHED, NOT_OPEN):              # a one-shot or headless run never changes the window
+        n = len(others)
+        on = "; ".join(f'"{row(c.session).name()}"' for c in others)
+        window_why += (f"; {n} more terminal chat{'s' if n != 1 else ''} of {name} {'are' if n != 1 else 'is'} open "
+                       f"(on {on}: a one-shot or headless run, or a terminal herdr does not show), not "
+                       + ("the window" if window == ATTACHED else "a window"))
 
     # -- home: the window's session, else the private chat's
     if win is not None:
@@ -441,9 +556,13 @@ def view(profile: str, name: str, home_dir: Path, routes: list, board: tuple, ch
         home = row(dm[0][2])
         home_why = (f"With no window open, home is the session {name}'s Telegram private chat uses. Nothing chooses "
                     "a home on purpose yet: this is a picture only")
+    elif dm:
+        home, home_why = None, (f"{name} has no home session yet: the window's session is not known, and the "
+                                "Telegram private chat is not taken for home while a window is open")
     else:
-        home, home_why = None, (f"{name} has no home session yet: no window session is known and no Telegram "
-                                "private chat")
+        home, home_why = None, (f"{name} has no home session yet: "
+                                + ("no window is open" if window == NOT_OPEN else "the window's session is not known")
+                                + f" and {name} has no Telegram private chat")
     if home is not None and win is not None and win.id != home.id:
         window = SEPARATE
 
@@ -452,8 +571,9 @@ def view(profile: str, name: str, home_dir: Path, routes: list, board: tuple, ch
     if not dm:
         telegram, telegram_why = NO_DM, f"{name} has no Telegram private chat on the gateway"
     elif home is None:
-        telegram = UNKNOWN
-        telegram_why = f"{name}'s Telegram private chat is on \"{tg[0].name()}\" (no home to compare it with)"
+        telegram = NOT_COMPARED
+        telegram_why = (f"{name}'s Telegram private chat is on \"{tg[0].name()}\"; with no home session known it is "
+                        "not compared with one")
     else:
         off = [s for s in tg if s.id != home.id]
         if off:
@@ -513,9 +633,12 @@ def view(profile: str, name: str, home_dir: Path, routes: list, board: tuple, ch
 
 
 def views(root: Path, profiles: list, names: Optional[dict] = None, *, panes: Optional[Callable[[], list]] = None,
-          procs: Callable[[list], dict] = real_procs, now: Optional[float] = None) -> dict:
-    """profile -> HomeView for every profile given. ONE herdr pane list, ONE ps per profile with a live record,
-    read-only database reads. Never raises for one agent's bad file: that agent's view carries the error."""
+          procs: Callable[[list], dict] = real_procs, now: Optional[float] = None,
+          pane_procs: Optional[Callable[[str], dict]] = None) -> dict:
+    """profile -> HomeView for every profile given. ONE herdr pane list, ONE ps per profile with a live record, and
+    (with pane_procs: pane id -> herdr's process-info answer) one herdr question and one small ps per window pane of an
+    agent that has a live terminal chat; read-only database reads. Never raises for one agent's bad file: that agent's
+    view carries the error."""
     now = time.time() if now is None else now
     names = names or {}
     try:
@@ -528,12 +651,27 @@ def views(root: Path, profiles: list, names: Optional[dict] = None, *, panes: Op
     except (OSError, sqlite3.Error) as e:
         routes, route_error = [], f"the gateway's Telegram routes could not be read ({type(e).__name__})"
     board = read_board(root)
+    asked: dict = {}
+
+    def proc_of(pane: str) -> PaneProc:
+        if pane not in asked:
+            try:
+                if pane_procs is None:
+                    raise RuntimeError("the desk does not ask herdr what runs in a window")
+                asked[pane] = pane_proc(pane, pane_procs(pane), procs)
+            except Exception as e:                   # noqa: BLE001  remembered, so herdr is asked once per pane
+                asked[pane] = e
+        got = asked[pane]
+        if isinstance(got, Exception):
+            raise got
+        return got
     out = {}
     for profile in profiles:
         name = names.get(profile) or profile
         home_dir = root / "profiles" / profile
         try:
-            v = view(profile, name, home_dir, routes, board, read_chats(home_dir, procs), pane_list, now)
+            v = view(profile, name, home_dir, routes, board, read_chats(home_dir, procs), pane_list, now,
+                     pane_procs=proc_of if pane_procs is not None else None)
         except Exception as e:                       # noqa: BLE001  one agent's odd file never takes the picture down
             v = HomeView(profile, name, error=f"{name}'s sessions could not be read ({type(e).__name__}: {str(e)[:80]})")
         if route_error and not v.error:
@@ -544,8 +682,8 @@ def views(root: Path, profiles: list, names: Optional[dict] = None, *, panes: Op
 
 def reader(root: Path, herdr: Optional[str]) -> Callable[[list, dict, float], dict]:
     """The desk's reader: (profiles, names, now) -> profile -> HomeView."""
-    panes = herdr_reader(herdr)
-    return lambda profiles, names, now: views(root, profiles, names, panes=panes, now=now)
+    panes, pane_procs = herdr_reader(herdr), herdr_proc_reader(herdr)
+    return lambda profiles, names, now: views(root, profiles, names, panes=panes, now=now, pane_procs=pane_procs)
 
 
 # ---- words for the desk and the command line ----------------------------------------------------------------------
@@ -634,7 +772,8 @@ def main(argv: list) -> int:
     profiles = sorted(p.name for p in (root / "profiles").iterdir()
                       if p.is_dir() and (p / "state.db").exists()) if (root / "profiles").is_dir() else []
     wanted = [a for a in argv if not a.startswith("-")] or profiles
-    print(report(views(root, wanted, names, panes=herdr_reader(S.HERDR_BIN))))
+    print(report(views(root, wanted, names, panes=herdr_reader(S.HERDR_BIN),
+                       pane_procs=herdr_proc_reader(S.HERDR_BIN))))
     return 0
 
 

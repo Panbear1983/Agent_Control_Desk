@@ -115,9 +115,14 @@ read the whole team at a glance, and Enter on a cell opens a small menu of the c
   each Hermes agent, the conversation its terminal window is in (voice types into that window, so voice is on it
   too), whether its Telegram private chat is on that same conversation, and how many other saved conversations
   ("strays") it has: `home session: "<title>" | window: attached | Telegram: separate | strays: 4`. Red where
-  Telegram or the window sits on a different conversation, yellow when the desk cannot tell (two terminal chats
-  open), grey none. It is read-only: Hermes' own session lists and routing are opened read-only, the window's
-  session comes from Hermes' own record of its live terminal chat, and no key changes anything. The full list,
+  Telegram or the window sits on a different conversation, yellow when the desk cannot tell (two windows of the
+  same agent open), grey none. Which terminal chat IS the window: the one herdr says runs in the agent's window
+  pane (`herdr pane process-info`: the program in the pane, or the pane's terminal). Another chat of the same agent
+  (a one-shot test run, a headless run) is listed as "another terminal chat is open on it" and never makes the
+  window unknown; with no window open, such a run is not taken for one. With no home known, Telegram says "not
+  compared" and names the private chat's conversation. It is read-only: Hermes' own session lists and routing are
+  opened read-only, the window's session comes from Hermes' own record of its live terminal chat, and no key
+  changes anything. The full list,
   with the strays the desk *would* archive (soft-hide, never delete; a later step, only with your yes):
   `.venv/bin/python acd_sessions.py`.
 - **Session wiring (w).** One box per Hermes agent: the sessions still open (title, short id; `i` shows the full
@@ -391,7 +396,9 @@ panel's own code (backup, read-back, history):
 
 It does not fight: a drift must be seen on two runs (at least 90 s apart) before it is repaired, and a setting that has
 been put back 3 times within an hour is left alone and reported. **Pause**: <kbd>p</kbd> on the Agent Control Desk, or
-`python3 watcher.py pause` (a file `~/.voice_desk/watcher_paused`; the top strip shows WATCHER PAUSED in grey). Telegram
+`python3 watcher.py pause` (a file `~/.voice_desk/watcher_paused`). On the desk's status line this watcher is the
+"voice watcher" (`voice watcher not running: nothing repairs voice settings` when its job is not loaded, `voice
+watcher paused: ...` when paused); the desk's own "model watcher" next to it watches models and backups. Telegram
 goes to Peter's own chat **only** for what it cannot repair (a fix that no longer fits Hermes, a file it cannot read, a
 setting that keeps changing back, a restored Hermes fix that needs a gateway restart): one plain sentence, each problem
 once until it clears, at most one message an hour, sent with `hermes -p orchestrator send` like the gateway guard does
@@ -507,8 +514,9 @@ and restart the Telegram gateway from a separate terminal, to hear a change. The
 names, greetings, hint words and mic settings at start (restart it after changing those); voices
 are read fresh before every spoken line. The Agent Control Desk lists every agent's voice and
 runs the same check on every read: the status line says "voice settings match agents.toml" when
-nothing differs, and a red line in the top strip names the agents and the first difference when a
-profile was hand-edited away from `agents.toml` (`.venv/bin/python -m voicecfg check` lists them all).
+nothing differs, and a red line in the top strip names the agents and writes out every difference (up to 8; a
+longer list ends "and N more") when a profile was hand-edited away from `agents.toml` (`.venv/bin/python -m
+voicecfg check` lists them all).
 
 Esther keeps her own Kokoro voice everywhere: Voice Desk speaks her lines through her script
 (`command` in her block), with an Edge voice (`fallback`) only if Kokoro fails.

@@ -126,8 +126,9 @@ class StatusLineWraps(unittest.TestCase):
     def test_no_item_is_ever_split_across_two_lines(self):
         snap = self.snap()
         # the failing light (the muted Mac output) is a red line in the warning strip, so it is not said again here
-        items = ["watcher: reports only (automatic put-back is off)", "● voice engine OK", "● Hermes gateway up",
-                 "● speech queue on", "● Hermes fixes present (9/9)", "● Voice Desk watcher not running"]
+        items = ["model watcher: reports only (automatic put-back is off)", "● voice engine OK", "● Hermes gateway up",
+                 "● speech queue on", "● Hermes fixes present (9/9)",
+                 "● voice watcher not running: nothing repairs voice settings"]
         for width in (198, 170, 120, 90, 60):
             rows = acd.systems_text(snap, width).plain.split("\n")
             self.assertTrue(all(len(r) <= width for r in rows), (width, rows))

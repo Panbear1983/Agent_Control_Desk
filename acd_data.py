@@ -1648,6 +1648,9 @@ def _count(n: int, one: str, many: str) -> str:
     return f"{n} {one if n == 1 else many}"
 
 
+DRIFT_SHOWN = 8                  # voice differences written out in full in the top strip (the rest are counted)
+
+
 def warnings(views: tuple[AgentView, ...], problems: list[str] = (),
              desk: Optional[DeskRecord] = None, watch: Any = None, lights: tuple = (),
              others: tuple = (), voice: Optional[VoiceCheck] = None, voicewatch: Any = None) -> tuple[Warning, ...]:
@@ -1664,9 +1667,13 @@ def warnings(views: tuple[AgentView, ...], problems: list[str] = (),
                            + " changed behind the desk's back (" + ", ".join(who)
                            + "): press Enter on the red cell to put it back or accept it"))
     if voice is not None and voice.ok is False:
+        # every difference, in full (Kylie 2026-11-25: the line cut after the first one, so the second never showed);
+        # the strip wraps. Only a very long list is shortened, and then it says how many more there are.
+        shown = voice.lines[:DRIFT_SHOWN]
+        more = len(voice.lines) - len(shown)
         out.append(Warning(RED, _count(len(voice.lines), "voice setting differs", "voice settings differ")
-                           + " from agents.toml (" + ", ".join(voice.who) + "): " + voice.lines[0][:160]
-                           + (" …" if len(voice.lines) > 1 else "")
+                           + " from agents.toml (" + ", ".join(voice.who) + "): " + "; ".join(shown)
+                           + (f"; and {more} more" if more else "")
                            + ". `.venv/bin/python -m voicecfg check` lists them, `sync --dry-run` shows the fix"))
     elif voice is not None and voice.ok is None:
         out.append(Warning(YELLOW, "the voice settings could not be compared with agents.toml (voicecfg check: "

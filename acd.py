@@ -1191,6 +1191,18 @@ def listener_item(view: "P.ListenerView") -> Text:
     return t
 
 
+def voice_watcher_words(label: str) -> str:
+    """The Voice Desk's watcher (watcher.py: a check every 5 minutes that puts drifted voice switches, voices and
+    Hermes fixes back) in words that say WHICH watcher and what its state means (Kylie 2026-11-25: a grey "Voice Desk
+    watcher not running" said neither). Short enough for a 60-column desk."""
+    low = label.lower()
+    if low.startswith("watcher not running"):
+        return "voice watcher not running: nothing repairs voice settings"
+    if low.startswith("watcher paused"):
+        return "voice watcher paused: nothing repairs voice settings"
+    return "voice " + label.replace("(p on the desk resumes)", "").strip()
+
+
 def systems_text(snap: Optional[D.Snapshot], width: int = 10_000, listener: Optional["P.ListenerView"] = None) -> Text:
     """One line: the voice line, the watcher's mode, then the Voice Desk's own health strip (voice engine,
     gateway, queue ...). A light that is failing is not repeated here: it is already a red line above."""
@@ -1201,7 +1213,7 @@ def systems_text(snap: Optional[D.Snapshot], width: int = 10_000, listener: Opti
         items.append(listener_item(listener))
     if snap.watch_mode:
         t = Text()
-        t.append("watcher: ", style=DIM)
+        t.append("model watcher: ", style=DIM)          # the desk's own watcher (acd_watch.py): models and backups
         t.append(snap.watch_mode, style=COLOUR[D.YELLOW] if snap.watch_paused else DIM)
         items.append(t)
     vc = snap.voice_check
@@ -1214,8 +1226,7 @@ def systems_text(snap: Optional[D.Snapshot], width: int = 10_000, listener: Opti
         if ok is False:                                 # already a red line in the warning strip: said once
             continue
         if label.lower().startswith("watcher"):         # the Voice Desk's own watcher (voice switches), not the desk's
-            label = "Voice Desk " + label.replace("(p on the desk resumes)", "").strip()
-            label = label.replace("WATCHER PAUSED", "watcher paused")
+            label = voice_watcher_words(label)
         colour = DIM if ok is None else COLOUR[D.GREEN] if ok else COLOUR[D.RED]
         t = Text()
         t.append("● ", style=colour)
