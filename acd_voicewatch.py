@@ -16,10 +16,14 @@ RED (the desk's top strip, and ONE macOS notification per failure streak, never 
     * a window is open but cannot be read
     * the last 3 attempts for an agent failed, counted since the listener last started (failures from before a
       restart are shown yellow: they were made by the old code)
+    * an agent's microphone is stuck INSIDE its open window (acd_micfix.offer: "mic-stuck" twice in a row, or the
+      window's own Hermes log says "mic unavailable" / "did not open within" since that window started). The desk
+      then offers m on that agent's column: restart the window on its home session (asked first; never by itself)
     * the listener is not running
 
 It only READS: `herdr pane list`, `herdr pane read` / `pane get` (the switchboard's own reads), the listener's log and
-status file. It never presses a key, never types, never changes a session, never sends anything anywhere except the
+status file, and per agent Hermes' record of its live terminal chat (+ one `ps`) and the end of its logs/errors.log.
+It never presses a key, never types, never changes a session, never sends anything anywhere except the
 one local notification. Install as a launchd job with ./install_voicewatch.sh (one check a minute, nothing kept
 running in between).
 
@@ -97,6 +101,7 @@ class AgentCheck:
     older_streak: int = 0            # failed in a row before that start (shown, never red)
     status: str = GREY
     why: str = ""
+    repair: str = ""                 # why the desk offers to restart the window (its microphone is stuck); "" = not
 
     @property
     def voice_words(self) -> str:
@@ -219,6 +224,8 @@ class Probe:
     status: Callable[[], dict]                       # the listener's status file
     names: dict                                      # profile -> display name
     now: Callable[[], float] = time.time
+    window_since: Callable[[str], float] = lambda profile: 0.0   # profile -> when its window's Hermes started (0 = ?)
+    hermes_log: Callable[[str], str] = lambda profile: ""        # profile -> the end of its own warnings log
 
 
 def _clock(ts: float) -> str:
@@ -267,8 +274,18 @@ def check_agent(profile: str, name: str, probe: Probe, herdr_ok: bool, tries: li
     said = ""
     if last is not None:
         said = f"last \"hello {name}\" {_when(last.at, now)}: {last.words()}" + (f" ({last.took})" if last.took else "")
+    repair = ""
+    if window == OPEN:                               # a stuck microphone inside the running window: offer a restart
+        try:
+            import acd_micfix
+            repair = acd_micfix.offer(tries, probe.hermes_log(profile), probe.window_since(profile), name)
+        except Exception:                            # noqa: BLE001  the offer never stops the check
+            repair = ""
     if window == UNREADABLE:
         status, why = RED, f"{name}'s window ({pane}) is open but cannot be read ({reads})"
+    elif repair:
+        status, why = RED, (f"{name}'s microphone is stuck inside its window ({pane}): {repair}. On the desk, m on "
+                            f"{name}'s column restarts that window on its home session")
     elif since >= FAIL_STREAK:
         status, why = RED, f"\"hello {name}\" failed {since} times in a row; {said}"
     elif window == UNKNOWN:
@@ -282,9 +299,9 @@ def check_agent(profile: str, name: str, probe: Probe, herdr_ok: bool, tries: li
         status, why = YELLOW, f"{name}'s window ({pane}) was read, but no input box or voice bar was seen"
     else:
         status, why = GREEN, f"{name}'s window ({pane}) reads fine: {VOICE_WORDS.get(voice, voice)}"
-    if said and said not in why:
+    if said and said not in why and not repair:      # the repair's own words already say the last attempts
         why += "; " + said
-    return AgentCheck(profile, name, window, pane, how, voice, reads, last, since, older, status, why)
+    return AgentCheck(profile, name, window, pane, how, voice, reads, last, since, older, status, why, repair)
 
 
 def check(probe: Probe) -> Watch:
@@ -335,6 +352,9 @@ def red_keys(w: Watch) -> dict:
             continue
         if a.window == UNREADABLE:
             out[f"unreadable:{a.profile}"] = f"{a.name}'s window cannot be read"
+        if a.repair:
+            out[f"micstuck:{a.profile}"] = (f"{a.name}'s microphone is stuck in its window; the desk can restart the "
+                                             "window (m)")
         if a.streak >= FAIL_STREAK:
             out[f"failed:{a.profile}"] = f"\"hello {a.name}\" failed {a.streak} times in a row"
     return out
@@ -443,6 +463,15 @@ def strip_lines(v: Optional[WatchView]) -> tuple[list, list]:
     return list(v.watch.red), list(v.watch.yellow)
 
 
+def repair_offer(v: Optional[WatchView], profile: str) -> str:
+    """Why the desk offers to restart this agent's window (its microphone is stuck), or "": only from a check that is
+    still running (a stale file's offer is not shown as now)."""
+    if v is None or v.watch is None or v.stale:
+        return ""
+    a = v.watch.agent(profile)
+    return a.repair if a is not None else ""
+
+
 # ---- the real look ------------------------------------------------------------------------------------------------
 def tail_of(path: Path, size: int = LOG_TAIL_BYTES) -> str:
     try:
@@ -458,10 +487,12 @@ def tail_of(path: Path, size: int = LOG_TAIL_BYTES) -> str:
 
 
 def real_probe() -> Probe:
+    import acd_micfix
     import acd_mount
     import panes
     import service
     import settings as S
+    root = acd_micfix.hermes_root()
     return Probe(
         panes_list=lambda: acd_mount.herdr_panes(S.HERDR_BIN),
         find_all=panes.find_all,
@@ -469,7 +500,9 @@ def real_probe() -> Probe:
         read_report=panes.read_report,
         log_tail=lambda: tail_of(S.STATE_DIR / "listener.log"),
         status=service.read_status,
-        names=dict(S.HERMES_DISPLAY_NAMES))
+        names=dict(S.HERMES_DISPLAY_NAMES),
+        window_since=lambda profile: acd_micfix.window_since(root, profile),
+        hermes_log=lambda profile: acd_micfix.hermes_log(root, profile))
 
 
 def default_path() -> Path:
