@@ -772,6 +772,8 @@ class AgentView:
     call_names: tuple = ()                            # what the voice line answers to (from the Voice Desk list)
     preview: bool = False                             # a dry run's would-be column (n on an unarmed desk): not saved
     home: Any = None                                  # acd_sessions.HomeView: its home session picture (None = not read)
+    mic_repair: str = ""                              # the voice check: why its window's stuck microphone may be
+                                                      # repaired by a restart (acd_micfix; m on the desk); "" = not
 
     @property
     def model_status(self) -> str:
@@ -1613,6 +1615,10 @@ def collect(paths: Paths, reader: Optional[LogReader] = None, yaml_loader: Calla
             watchv = paths.voicewatch(now)
         except Exception as e:                      # noqa: BLE001  a failed look must never take the desk down
             problems.append(f"the voice check's file could not be read ({type(e).__name__})")
+    if watchv is not None:                          # a stuck microphone the check found: m offers a window restart
+        import acd_voicewatch
+        views_t = tuple(dataclasses.replace(v, mic_repair=acd_voicewatch.repair_offer(watchv, v.profile))
+                        if acd_voicewatch.repair_offer(watchv, v.profile) else v for v in views_t)
     reach: dict = {}
     if paths.reach is not None:
         try:

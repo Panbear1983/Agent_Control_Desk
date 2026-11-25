@@ -136,6 +136,18 @@ read the whole team at a glance, and Enter on a cell opens a small menu of the c
   with ONE macOS notification per failure streak. `./install_voicewatch.sh` makes it a launchd job (once a minute;
   `--print` shows the job, `--remove` takes it away). Until it is installed the strip says, in yellow, that the
   check is not running.
+- **A stuck microphone (m).** Sometimes a window's microphone gets stuck INSIDE its running Hermes program ("hello
+  Kylie" shows REC but nothing records, and `/voice off` + `/voice on` does not clear it); only a restart of that
+  window clears it. When "hello <agent>" ended "mic-stuck" twice in a row, or the window's own Hermes log says "mic
+  unavailable" / "did not open within" since that window started, the voice check turns red and that agent's Home
+  session cell says `mic stuck · m restarts`. `m` on that column asks first, in plain words: the window closes and
+  reopens on the same conversation (nothing in it is lost; anything typed and not sent would be, so the desk refuses
+  while something is typed, or while a turn runs). Then it does what was done by hand on 2026-11-25: `/quit`, wait up
+  to a minute for the shell prompt (never Ctrl+C, never a kill), type the `hermes -c "<title>" -p <profile>` line
+  Hermes printed, wait for the window's title and voice bar, and check the session id is unchanged. Each step is shown
+  and written to `~/.voice_desk/micfix.log`. On a desk that is not armed `m` is a dry run: the steps, and whether it
+  would go ahead right now; nothing is pressed. Nothing restarts a window by itself. A read-only dry run from the
+  command line: `.venv/bin/python acd_micfix.py assistant`.
 
 ```bash
 ./acd.sh            # look, and try changes as dry runs

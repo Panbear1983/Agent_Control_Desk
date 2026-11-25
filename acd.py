@@ -25,6 +25,8 @@ blue a temporary override, red failed or changed behind the desk's back, grey of
   s        the standard fallback ladder for every agent: shows each agent's before and after first, then asks
   u  undo the newest change      r  restart review    c  read again now    q  close
   p  pause / resume the watcher
+  m  restart an agent's window whose microphone is stuck (acd_micfix.py): offered only while the voice check says so
+     (the agent's Home session cell is red "mic stuck"); asks first; an unarmed desk only shows the dry run
   t  silent voice test (one agent or everyone; made to files and checked, never played)
   l  the listener: what the voice line is doing, mute / hush / new conversation / restart / stop
   n  add an agent to the Voice Desk list      d  remove one (shows exactly what goes, asks first)
@@ -277,7 +279,7 @@ def rows_of(snap: Optional[D.Snapshot]) -> list[Row]:
     if any(getattr(o, "mount", None) is not None for o in (snap.others if snap else ())):
         rows.append(Row("mount", "Mounted session"))
     rows.append(Row("section:presence", SECTIONS[3], True))
-    if any(getattr(v, "home", None) is not None for v in agents):
+    if any(getattr(v, "home", None) is not None or getattr(v, "mic_repair", "") for v in agents):
         rows.append(Row("home", HOME_ROW))       # one home session per agent: a read-only picture (acd_sessions.py)
     for key, name in D.PLACES:
         rows.append(Row(f"presence:{key}", PLACE_ROW.get(key, name)))
@@ -373,15 +375,29 @@ def piece_cell(name: str, p: S.Piece, *, setting: str = "", fixed: str = "", mor
 # ---- one home session per agent (acd_sessions.py; brief 2026-11-25, card 2): a picture only ------------------------
 HOME_ROW = "Home session"
 HOME_FIXED = "a read-only picture; choosing a home and archiving strays is a later card"
+MIC_FIXED = "Enter opens nothing on this row; m restarts the window on its home session, after asking"
+
+
+def mic_detail(v: D.AgentView) -> list:
+    """The strip's first sentences when the voice check says the agent's microphone is stuck inside its window."""
+    return [f"Red: {v.name}'s microphone is stuck inside its window: {v.mic_repair}",
+            "A restart closes the window and reopens it on the same conversation; the desk refuses while a turn "
+            "runs or something is typed and unsent"]
 
 
 def home_cell(v: D.AgentView) -> Cell:
     """The agent's home session: green its window and its Telegram private chat are on ONE session, red where the
-    Telegram chat (or the window) sits on a different one, yellow the window's session is not known, grey none."""
+    Telegram chat (or the window) sits on a different one, yellow the window's session is not known, grey none.
+    A microphone stuck inside the window (the voice check) is red here first, with the key that repairs it."""
     h = v.home
     if h is None:
+        if v.mic_repair:
+            return Cell(D.RED, "mic stuck · m restarts", mic_detail(v), fixed=MIC_FIXED, short="mic stuck · m")
         return Cell()
     words, short = HS.cell_words(h)
+    if v.mic_repair:
+        return Cell(D.RED, "mic stuck · m restarts", mic_detail(v) + HS.detail(h), fixed=MIC_FIXED,
+                    short="mic stuck · m")
     return Cell(h.status, words, HS.detail(h), fixed=HOME_FIXED, short=short)
 
 
@@ -1895,6 +1911,39 @@ class WiringPopup(ModalScreen[None]):
         self.dismiss(None)
 
 
+REPAIR_KEYS = "Esc closes this box (a restart that has begun goes on; every step is also written to micfix.log)"
+
+
+class RepairPopup(ModalScreen[None]):
+    """m, after Y: the restart of one agent's window, step by step as it happens (or, on a desk that is not armed,
+    the dry run: the steps and what the desk sees now; nothing is pressed). The work runs on the desk itself
+    (Desk.run_mic_repair), so closing this box never stops a restart half way."""
+    CSS = _POPUP_CSS.format(name="RepairPopup") + "#box { width: 120; } #box-body { height: auto; max-height: 32; }"
+    BINDINGS = [Binding("escape", "close", "close")]
+
+    def __init__(self, title: str, intro: Text) -> None:
+        super().__init__()
+        self.title_words, self.lines = title, [intro]
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="box"):
+            yield Static(self.title_words, id="box-title")
+            with VerticalScroll(id="box-body"):
+                yield Static(join(self.lines), id="box-text")
+            yield Static(REPAIR_KEYS, id="box-keys")
+
+    def add(self, words: str, status: Optional[str] = None) -> None:
+        self.lines.append(line(status, words, tint=status is not None) if status else Text("  " + words))
+        try:
+            self.query_one("#box-text", Static).update(join(self.lines))
+            self.query_one("#box-body", VerticalScroll).scroll_end(animate=False)
+        except Exception:                                # noqa: BLE001  the box was closed: the work goes on
+            pass
+
+    def action_close(self) -> None:
+        self.dismiss(None)
+
+
 def results_text(results: list[E.Result]) -> tuple[str, Text]:
     """(title, body) for what a save did, or would do."""
     dry = any(r.dry for r in results)
@@ -1933,13 +1982,15 @@ _SHARED_KEYS = [Binding("t", "app.voice_test", "voice test", show=False),
                 Binding("g", "app.add_group", "add a Telegram group row", show=False),
                 Binding("u", "app.undo", "undo", show=False), Binding("r", "app.restart_review", "restart", show=False),
                 Binding("p", "app.pause_watcher", "pause the watcher", show=False),
-                Binding("w", "app.wiring", "session wiring", show=False)]
+                Binding("w", "app.wiring", "session wiring", show=False),
+                Binding("m", "app.mic_repair", "restart a window whose microphone is stuck", show=False)]
 
 # The letters are shown the way they are typed: plain lower-case keys, no Shift. Shown item by item, so a narrow
 # window breaks the line between two keys and never cuts one off.
 TABLE_KEYS = ("arrows move cell to cell", "Enter open the choices (on a row's name: for every agent)",
               "s standard ladder", "t voice test", "l listener", "w session wiring", "n add", "d remove",
               "g add Telegram group", "u undo", "r restart review", "p pause watcher", "c read again", "q close")
+MIC_KEY = "m restart a window whose microphone is stuck"     # shown only while the voice check offers it
 EDGE_WORDS = {"down": "that is the last row: nothing is below it", "up": "that is the first row: nothing is above it",
               "left": "that is the first column: the row names", "right": "that is the last column"}
 LABEL_WIDTH = 28
@@ -1968,8 +2019,10 @@ def names_base(rows: list, seen: int) -> int:
     return max(LABEL_WIDTH, min(need, seen // 3))
 
 
-def keys_text(width: int, note: str = "") -> Text:
+def keys_text(width: int, note: str = "", mic: bool = False) -> Text:
     items = [Text(k, style=DIM) for k in TABLE_KEYS]
+    if mic:                                     # a window's microphone is stuck: the key that repairs it, in red
+        items.insert(len(items) - 2, Text(MIC_KEY, style=COLOUR[D.RED]))
     if note:
         items.append(Text(note, style=COLOUR[D.YELLOW]))
     return flow(items, width, gap="   ")
@@ -2139,7 +2192,9 @@ class TableScreen(Screen):
         app = self.app
         self.query_one("#title", Static).update(app.title_text())
         self.query_one("#legend", Static).update(legend_text(app.text_width()))
-        self.query_one("#keys", Static).update(keys_text(app.text_width(), self.note))
+        self.query_one("#keys", Static).update(keys_text(app.text_width(), self.note,
+                                                         mic=snap is not None and any(getattr(v, "mic_repair", "")
+                                                                                      for v in snap.agents)))
         if snap is None:
             return
         self.query_one("#warnings", Static).update(warnings_text(snap))
@@ -2355,11 +2410,16 @@ class Desk(App):
                  launcher_armed: bool = False, runner: Optional[Callable[[list], tuple]] = None,
                  usage: Optional[H.UsageReader] = None, watching: bool = True, listener: Any = None,
                  synth: Optional[Callable] = None, probe: Optional[Callable] = None,
-                 telegram: Optional[Callable] = None) -> None:
+                 telegram: Optional[Callable] = None, mic_hands: Any = None) -> None:
         super().__init__()
         # the voice line's own plumbing. A desk built with its own collector (a test, a picture) gets none unless
         # it is handed one, so it can never reach the real listener by accident.
         self.listener_svc = listener if listener is not None else (P.RealListener() if collector is None else None)
+        # the hands that may restart a window whose microphone is stuck (acd_micfix.Hands): the same rule. A test desk
+        # gets none unless it is handed fakes, so no test can ever type into a real window.
+        self.mic_hands = mic_hands
+        self.mic_real = mic_hands is None and collector is None
+        self.mic_running = ""                                    # the profile whose window is being restarted now
         # the one door to Telegram (getChatMember only, for the group rows): the same rule, so a test desk never
         # reaches the real Telegram by accident
         self.telegram = telegram if telegram is not None else (TG.telegram_ask if collector is None else None)
@@ -3922,6 +3982,102 @@ class Desk(App):
     def action_wiring(self) -> None:
         """w: the session wiring view (acd_wiring.py): every agent's open sessions, and voice -> window -> session."""
         self.push_screen(WiringPopup())
+
+    # -- m: restart a window whose microphone is stuck (acd_micfix.py; brief 2026-11-25) -----------------------------
+    def hands(self) -> Any:
+        """The hands for a restart: the ones this desk was given, the real ones on the real desk, else None."""
+        if self.mic_hands is None and self.mic_real:
+            import acd_micfix
+            self.mic_hands = acd_micfix.real_hands()
+        return self.mic_hands
+
+    def action_mic_repair(self) -> None:
+        """m on an agent's column: offered only while the voice check says that agent's microphone is stuck inside its
+        window. Asks first, in plain words. An unarmed desk only shows the dry run; nothing ever runs by itself."""
+        import acd_micfix
+        col = self.chosen()
+        if col is None or not is_agent(col):
+            self.push_screen(NoticePopup("Restart a window whose microphone is stuck", Text(
+                "m restarts a Hermes agent's window whose microphone is stuck. Put the cursor on that agent's column "
+                "first (the voice check marks it red on the Home session row).")))
+            return
+        name, profile, why = col.name, col.profile, getattr(col, "mic_repair", "")
+        if not why:
+            self.push_screen(NoticePopup(f"Restart {name}'s window", join([
+                Text(f"The voice check does not say {name}'s microphone is stuck, so the desk offers no restart."),
+                Text(f"It offers one when \"hello {name}\" ended mic-stuck {acd_micfix.STUCK_IN_A_ROW} times in a row, "
+                     f"or {name}'s window logged that its microphone would not open (since that window started).",
+                     style=DIM)])))
+            return
+        if self.mic_running:
+            self.push_screen(NoticePopup(f"Restart {name}'s window", Text(
+                f"A restart is already running ({self.mic_running}). One at a time.")))
+            return
+        dry = not self.is_armed
+        body = [Text(f"Why: {why}."), Text(""),
+                Text(f"What will happen: {name}'s window closes and reopens on the same conversation. Nothing in the "
+                     "conversation is lost: Hermes keeps it, and the window comes back on it."),
+                Text(f"Anything typed in {name}'s window and not sent WOULD be lost, so the desk will not start while "
+                     "something is typed there, nor while a turn is running: it says so and presses nothing.",
+                     style=COLOUR[D.YELLOW]),
+                Text(""), Text("The steps:", style="bold")]
+        body += [Text("  " + s) for s in acd_micfix.steps_words(name, profile)]
+        body += [Text(""), self.dry_line()]
+        ask = f"yes, restart {name}'s window now" if not dry else "yes, show the dry run (nothing is pressed)"
+        title = f"Restart {name}'s window on its home session?" + (" (dry run)" if dry else "")
+
+        def go(yes: bool) -> None:
+            if not yes:
+                return
+            popup = RepairPopup(f"Restart {name}'s window" + (": dry run, nothing is pressed" if dry else ""),
+                                Text("Dry run: the desk only reads; nothing is pressed or typed." if dry else
+                                     f"Restarting {name}'s window. Every step is shown here as it happens.",
+                                     style=COLOUR[D.YELLOW] if dry else COLOUR[D.RED]))
+            self.push_screen(popup)
+            if not dry:
+                self.mic_running = name
+            self.run_mic_repair(profile, name, dry, popup)
+        self.push_screen(NoticePopup(title, join(body), ask=ask), go)
+
+    @work(thread=True, group="acd-micfix")
+    def run_mic_repair(self, profile: str, name: str, dry: bool, popup: "RepairPopup") -> None:
+        """The restart itself, on the desk (closing the box never stops it half way). Each step goes to the box as it
+        happens and, for a real restart, to ~/.voice_desk/micfix.log."""
+        import acd_micfix
+
+        def tell(words: str, status: Optional[str] = None) -> None:
+            try:
+                self.call_from_thread(popup.add, words, status)
+            except Exception:                            # noqa: BLE001  the desk is closing: the log still has it
+                pass
+        try:
+            hands = self.hands()
+            if hands is None:
+                if dry:
+                    for s in acd_micfix.steps_words(name, profile):
+                        tell(s)
+                tell("This desk was not given a way to reach the windows (a test or picture desk): nothing was "
+                     "looked at, pressed or typed.", D.YELLOW)
+                return
+            fix = acd_micfix.Repair(hands, log_path=None if dry else acd_micfix.log_path(),
+                                    on_step=None if dry else tell)
+            out = fix.run(profile, name, dry=dry)
+            if dry:
+                for s in out.steps[:-1]:                 # the last step is "right now ...": said once, below
+                    tell(s)
+                tell(out.said, D.YELLOW)
+            else:
+                tell(out.said, D.GREEN if out.ok else D.RED)
+        except Exception as e:                           # noqa: BLE001  a failed repair must never take the desk down
+            tell(f"The restart stopped on an error ({type(e).__name__}: {str(e)[:120]}). Look at {name}'s window; "
+                 "nothing more was typed.", D.RED)
+        finally:
+            if not dry:
+                self.mic_running = ""
+                try:
+                    self.call_from_thread(self.action_reread)
+                except Exception:                        # noqa: BLE001
+                    pass
 
     def listener_order(self, action: str) -> None:
         edit, svc = self.edit, self.listener_svc
