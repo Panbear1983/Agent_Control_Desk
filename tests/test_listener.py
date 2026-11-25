@@ -629,7 +629,7 @@ class FakePanes:
     def state(self, pane):
         return self.bar.get(pane, "gone")
 
-    def start(self, pane, wait_sec=0):
+    def start(self, pane, wait_sec=0, **kw):
         self.pressed.append(pane)
         if self.start_result == "started":
             self.bar[pane] = "recording"

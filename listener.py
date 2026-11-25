@@ -462,14 +462,14 @@ class Listener:
             # glued to the name was heard only by us, so say so instead of silently losing it.
             log(f"switchboard: {name}: question with the name not passed on ({rest[:60]!r})")
             self.speak(f"{name} is listening, say that again after the beep.")
-        result = self.panes.start(pane)
+        result = self._start_window(pane, name)
         if result == "gone":
             # 2026-11-25: one unreadable read is not a closed window. Look again once, a second later (the
             # window may also have a new pane id), before Peter hears that it could not be started.
             log(f"switchboard: {name} ({pane}) could not be read ({self._read_report(pane)}); trying once more")
             time.sleep(S.PANE_GONE_RETRY_SEC)
             pane = self.panes.find(profile) or pane
-            result = self.panes.start(pane)
+            result = self._start_window(pane, name)
         self._hand_state = ""
         self._hand_active_at, self._hand_off_seen = self.clock(), False
         self._held, self._held_spent = None, False
@@ -491,6 +491,39 @@ class Listener:
         self.speak(self._no_start_line(name, result), after="asleep")
         self.settle()
         return "no-window"
+
+    def _start_window(self, pane: str, name: str) -> str:
+        """panes.start(): ONE Ctrl+B, then a patient wait for the window to really record (2026-11-25: Kylie's
+        window opened its microphone ~32 s after the press). If ● REC has not shown after PANE_SLOW_SAY_SEC,
+        Peter hears "<name>'s window is slow, one moment." once. How long the start took goes in the log."""
+        done, rec_up, said = threading.Event(), threading.Event(), []
+
+        def on_wait(waited: float, rec_seen: bool) -> None:
+            if rec_seen:
+                rec_up.set()                           # her mic is opening: anything we say now could be recorded
+                if said and self.speaking:
+                    self.player.stop()                 # cut our "one moment" short rather than talk into her mic
+            if said or rec_seen or waited < S.PANE_SLOW_SAY_SEC:
+                return
+            said.append(waited)
+            log(f"switchboard: {name}'s window has not reacted {waited:.0f} s after Ctrl+B; waiting, no second press")
+            threading.Thread(target=self._say_slow, args=(name, done, rec_up), daemon=True,
+                             name="slow-window").start()
+
+        try:
+            result = self.panes.start(pane, on_wait=on_wait)
+        finally:
+            done.set()
+        report = getattr(self.panes, "start_report", None)
+        took = report(pane) if report else ""
+        if took and not took.startswith("not pressed"):   # a busy window is retried every 2 s: no log line each time
+            log(f"switchboard: {name} ({pane}) start: {took}")
+        return result
+
+    def _say_slow(self, name: str, done: threading.Event, rec_up: threading.Event) -> None:
+        """The "one moment" line, dropped if her window started recording (or the start ended) before our turn."""
+        self.speak(f"{name}'s window is slow, one moment.", only_if=lambda: not done.is_set() and not rec_up.is_set())
+        self.settle()
 
     def _read_report(self, pane: str) -> str:
         """What each herdr read source gave for this window (panes.read_report); a stand-in may have none."""
@@ -523,7 +556,8 @@ class Listener:
             if self.clock() - self._hand_since > S.PANE_GIVE_UP_SEC:
                 return self._take_back("window stayed busy")
             self._hand_hold = self.clock() + S.PANE_RETRY_SEC
-            result = self.panes.start(pane, wait_sec=1.0)
+            # one press and the same patient wait as hand_off (a slow window holds this tick up to PANE_START_SEC)
+            result = self._start_window(pane, self.brain.name(self.brain.target()))
             if result == "gone" and not self._hand_gone:
                 # one unreadable read is a hiccup: read again at the next retry (PANE_RETRY_SEC, >= 1 s) first
                 self._hand_gone = True

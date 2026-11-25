@@ -134,7 +134,7 @@ class FakeWindows:
     def state(self, pane):
         return self.look(pane)[0]
 
-    def start(self, pane, wait_sec=0):
+    def start(self, pane, wait_sec=0, **kw):
         self.pressed.append(pane)
         self.screen[pane] = "old reply text\n" + REC_LINE + REC_TAIL
         return "started"

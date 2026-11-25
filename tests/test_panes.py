@@ -188,19 +188,20 @@ class StartTest(unittest.TestCase):
             self.assertEqual(P.start("wH:pT", wait_sec=self.WAIT), "started")
         self.assertEqual(w.keys, ["ctrl+b"])
 
-    def test_ignored_ctrl_b_is_pressed_once_more(self):
+    def test_ignored_ctrl_b_is_never_pressed_again(self):
+        # 2026-11-25: a second Ctrl+B on a window that is still catching up stops the recording it starts late
         with FakeWindow(NARROW_IDLE, [NARROW_IDLE, REC_CONFIRMED]) as w:
-            self.assertEqual(P.start("wH:pT", wait_sec=self.WAIT), "started")
-        self.assertEqual(w.keys, ["ctrl+b", "ctrl+b"])
+            self.assertEqual(P.start("wH:pT", wait_sec=self.WAIT), "no-rec")
+        self.assertEqual(w.keys, ["ctrl+b"])
 
-    def test_ignored_twice_is_an_honest_failure(self):
+    def test_ignored_is_an_honest_failure(self):
         with FakeWindow(NARROW_IDLE, [NARROW_IDLE, NARROW_IDLE]) as w:
             self.assertEqual(P.start("wH:pT", wait_sec=self.WAIT), "no-rec")
-        self.assertEqual(w.keys, ["ctrl+b", "ctrl+b"])
+        self.assertEqual(w.keys, ["ctrl+b"])
 
     def test_rec_without_a_microphone_is_stuck_and_not_pressed_again(self):
         with FakeWindow(NARROW_IDLE, [REC_STUCK]) as w:
-            self.assertEqual(P.start("wH:pT", wait_sec=self.WAIT), "mic-stuck")
+            self.assertEqual(P.start("wH:pT", wait_sec=self.WAIT, confirm_sec=self.WAIT), "mic-stuck")
         self.assertEqual(w.keys, ["ctrl+b"])           # a second Ctrl+B on REC would mean "stop"
 
     def test_already_stuck_before_we_press(self):
@@ -228,7 +229,7 @@ class StartTest(unittest.TestCase):
         wide = f"{RULE}\n🎤 ❯ \n{RULE}\n 🎤 Voice mode | TTS on | Continuous  —  Ctrl+B to record \n{STATS}\n"
         with FakeWindow(wide, [wide, wide]) as w:
             self.assertEqual(P.start("wH:pT", wait_sec=self.WAIT), "no-rec")
-        self.assertEqual(w.keys, ["ctrl+b", "ctrl+b"])
+        self.assertEqual(w.keys, ["ctrl+b"])
 
     def test_voice_off_is_turned_on_then_recorded(self):
         class W(FakeWindow):

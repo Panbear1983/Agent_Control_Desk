@@ -430,59 +430,92 @@ def has_draft(ansi_tail: Optional[str]) -> bool:
     return not after.startswith("\x1b[3m")               # italic = the placeholder, not typed text
 
 
-def _await_rec(pane: str, wait_sec: float) -> str:
-    """After a Ctrl+B: started | mic-stuck | busy | ignored."""
-    deadline = time.monotonic() + wait_sec
-    stuck_deadline = deadline + wait_sec          # ● REC is up: give the recorder a little longer to open
+_timings: dict = {}              # pane -> how its last start() went, in words (start_report)
+
+
+def _await_rec(pane: str, wait_sec: float, confirm_sec: float, on_wait=None) -> tuple[str, Optional[float]]:
+    """After THE Ctrl+B: (started | mic-stuck | busy | no-rec, seconds from the press to ● REC or None).
+
+    Polls until the window really records. Never presses anything: a window that is catching up may act on the
+    press late (2026-11-25: ~26 s), and a second Ctrl+B on it would stop the recording it is about to start.
+      no ● REC within wait_sec        -> no-rec
+      ● REC, but no "● Recording" line within confirm_sec of ● REC showing up -> mic-stuck (Hermes shows ● REC
+                                         BEFORE it opens the microphone; opening took 8.6 s on 2026-11-25)
+      a turn starts (busy, transcribing) before any ● REC -> busy (the caller retries once she is free)
+    on_wait(seconds since the press, ● REC seen yet) is called on every poll (the listener's "one moment")."""
+    pressed = time.monotonic()
+    rec_at: Optional[float] = None
     while True:
         now, tail = _look(pane)
-        if recording_confirmed(tail):
-            return "started"
-        if now in ("busy", "transcribing"):
-            return "busy"                         # a turn is running: Hermes ignores Ctrl+B mid-turn
         t = time.monotonic()
-        if now == "recording":
-            if t > stuck_deadline:
-                return "mic-stuck"
-        elif t > deadline:
-            return "ignored"
+        if now == "recording" and rec_at is None:
+            rec_at = t - pressed
+        if recording_confirmed(tail):
+            return "started", rec_at
+        if now in ("busy", "transcribing"):
+            if rec_at is not None:                # it recorded (the "● Recording" line came and went between reads)
+                return "started", rec_at
+            return "busy", None                   # a turn is running: Hermes ignores Ctrl+B mid-turn
+        if rec_at is not None:
+            if t - pressed > rec_at + confirm_sec:
+                return "mic-stuck", rec_at
+        elif t - pressed > wait_sec:
+            return "no-rec", None
+        if on_wait is not None:
+            try:
+                on_wait(t - pressed, rec_at is not None)
+            except Exception:                     # the listener's callback never breaks the wait
+                pass
         time.sleep(0.2)
 
 
-def start(pane: str, wait_sec: float = S.PANE_START_SEC) -> str:
-    """Press Ctrl+B in the window (turning voice mode on first if it is off) and confirm it is
-    recording. Returns started | busy | draft | no-voice | no-rec | mic-stuck | gone.
+def start_report(pane: str) -> str:
+    """Plain words for the log: how long the last start() in this pane took (press -> ● REC -> microphone open)."""
+    return _timings.get(pane, "not started yet")
+
+
+def start(pane: str, wait_sec: Optional[float] = None, confirm_sec: Optional[float] = None, on_wait=None) -> str:
+    """Press Ctrl+B in the window ONCE (turning voice mode on first if it is off) and wait until it really records.
+    Returns started | busy | draft | no-voice | no-rec | mic-stuck | gone.
 
     "started" only when the window really records: ● REC on the bar and Hermes' own "● Recording..."
     line (Kylie 2026-11-17: Voice Desk twice said "Kylie is listening" while her mic never opened).
-    Ctrl+B ignored -> pressed once more, then "no-rec". ● REC that never confirms -> "mic-stuck",
-    without a second press (on a recording window Ctrl+B means stop)."""
+    Never a second press (2026-11-25: Kylie's window opened its microphone ~32 s after the first Ctrl+B; a second
+    press while it catches up would switch that late recording straight off). Waits up to wait_sec
+    (S.PANE_START_SEC, 30 s) for ● REC, then "no-rec"; ● REC that never confirms -> "mic-stuck".
+    start_report(pane) says afterwards how long it took."""
+    wait_sec = S.PANE_START_SEC if wait_sec is None else wait_sec
+    confirm_sec = S.PANE_REC_CONFIRM_SEC if confirm_sec is None else confirm_sec
     now, tail = _look(pane)
     if now == "gone":
+        _timings[pane] = "not pressed (window unreadable)"
         return "gone"
     if now == "recording":
+        _timings[pane] = "not pressed (it was already recording)"
         return "started" if recording_confirmed(tail) else "mic-stuck"   # already recording there (or stuck)
     if now in ("transcribing", "busy", "unclear"):
+        _timings[pane] = "not pressed (busy)"
         return "busy"                          # mid-turn: the caller tries again when she is free
     if now == "off":
         if not stash_draft(pane):
+            _timings[pane] = "not pressed (unsent typing)"
             return "draft"                     # the stash did not take: never type into Peter's message
         _type_line(pane, "/voice on")
         deadline = time.monotonic() + wait_sec
         while _look(pane)[0] not in ("voice-idle", "conversation"):   # /voice on runs as a busy command
             if time.monotonic() > deadline:
+                _timings[pane] = f"not pressed (/voice on did not take within {wait_sec:.0f} s)"
                 return "no-voice"
             time.sleep(0.2)
-    for attempt in range(2):
-        if attempt:
-            again, _ = _look(pane)
-            if again == "recording":           # the first press opened it late: wait for it, no second press
-                got = _await_rec(pane, wait_sec)
-                return "no-rec" if got == "ignored" else got
-            if again not in ("voice-idle", "conversation"):
-                return "busy"                  # something changed since the first press: do not toggle it
-        _herdr("pane", "send-keys", pane, "ctrl+b")
-        got = _await_rec(pane, wait_sec)
-        if got != "ignored":
-            return got
-    return "no-rec"
+    _herdr("pane", "send-keys", pane, "ctrl+b")
+    pressed = time.monotonic()
+    got, rec_at = _await_rec(pane, wait_sec, confirm_sec, on_wait)
+    took = time.monotonic() - pressed
+    rec = f"● REC at {rec_at:.1f} s" if rec_at is not None else "no ● REC"
+    _timings[pane] = {
+        "started": f"recording {took:.1f} s after Ctrl+B ({rec})",
+        "mic-stuck": f"{rec}, microphone not open {took:.1f} s after Ctrl+B",
+        "no-rec": f"no ● REC {took:.1f} s after Ctrl+B (pressed once)",
+        "busy": f"a turn started {took:.1f} s after Ctrl+B",
+    }[got]
+    return got

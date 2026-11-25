@@ -293,7 +293,7 @@ class StubWindows:
     def find_note(self, profile):
         return ""
 
-    def start(self, pane, wait_sec=0):
+    def start(self, pane, wait_sec=0, **kw):
         self.pressed.append(pane)
         return self.results.pop(0) if len(self.results) > 1 else self.results[0]
 

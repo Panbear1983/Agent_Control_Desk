@@ -157,7 +157,13 @@ HERMES_SESSION_DIR = STATE_DIR / "hermes_sessions"      # one session id per pro
 PANE_MODE = os.environ.get("VOICE_DESK_PANES", "1") != "0"
 HERDR_BIN = os.environ.get("VOICE_DESK_HERDR_BIN", "/opt/homebrew/bin/herdr")
 PANE_WORKSPACE = "wH"            # the Hermes Agents workspace, preferred if a profile is open twice
-PANE_START_SEC = 3.0             # how long Ctrl+B may take to show "● REC" before we call it busy
+# 2026-11-25 09:49 ("hello Kylie" said "could not start"): Kylie's window took ~25 s to act on Ctrl+B and ~9 s more
+# to open its microphone (probably the Mac's sound system: it logged overloads at 5-10x the usual rate then). The
+# listener had waited 3 s, pressed a second time (on a window that is catching up, a second Ctrl+B means "stop") and
+# given up. Now: ONE press, then a patient wait.
+PANE_START_SEC = 30.0            # after the one Ctrl+B (and after /voice on): how long the window may take to show ● REC
+PANE_REC_CONFIRM_SEC = 12.0      # ● REC is up: how long Hermes may take to really open the mic, else "mic-stuck"
+PANE_SLOW_SAY_SEC = 6.0          # no ● REC yet after this long: say "Kylie's window is slow, one moment." (once)
 PANE_END_POLLS = 3               # status-bar reads (one per 0.5 s tick) with no voice chat = it is over
 PANE_RETRY_SEC = 2.0             # window busy answering something typed: press Ctrl+B again this often
 PANE_GIVE_UP_SEC = 300           # still busy after this long: stop waiting, listen for a name again
