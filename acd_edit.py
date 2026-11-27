@@ -123,6 +123,8 @@ class EditPaths:
     grid: Any = None                        # the Voice Desk grid's own files (gridstate.Paths): the voice switches
     pins: Optional[Path] = None             # where the voice line keeps its mounted sessions (~/.voice_desk)
     herdr: Optional[str] = None             # herdr, asked (read-only) which terminal windows are open
+    models: Optional[Path] = None           # models.toml (modelcfg): the fallback types; None = no o key on this desk
+    throttle: Optional[Path] = None         # modelcfg's marks file (throttled.json): what is marked out
 
     @classmethod
     def default(cls, launcher_armed: bool = False) -> "EditPaths":
@@ -130,14 +132,18 @@ class EditPaths:
         base = D.Paths.default()
         vp = voiceedit.EditPaths.default()
         vp = dataclasses.replace(vp, toml=base.agents_toml)
-        return cls(state=Path(env("ACD_STATE", S.STATE_DIR / "acd")), profiles=base.profiles, rules=base.rules,
+        state = Path(env("ACD_STATE", S.STATE_DIR / "acd"))
+        return cls(state=state, profiles=base.profiles, rules=base.rules,
                    restart_request=Path(env("ACD_RESTART_REQUEST",
                                             HOME / ".hermes/profiles/orchestrator/state/gateway_restart.request")),
                    config_backups=Path(env("ACD_CONFIG_BACKUPS", HOME / ".hermes/profile-backups")),
                    voice=vp, launcher_armed=launcher_armed, members=base.members,
                    team_room_cmd=Path(env("ACD_TEAM_ROOM_CMD", HOME / ".local/bin/team-room")),
                    gateway_state=base.gateway_state, grid=base.grid,
-                   pins=Path(env("ACD_PINS", S.STATE_DIR)), herdr=S.HERDR_BIN)
+                   pins=Path(env("ACD_PINS", S.STATE_DIR)), herdr=S.HERDR_BIN,
+                   # the same two files `python -m modelcfg` uses by default (modelcfg.BLUEPRINT / THROTTLE_FILE)
+                   models=Path(env("ACD_MODELS", Path(__file__).resolve().parent / "models.toml")),
+                   throttle=Path(env("ACD_THROTTLE_FILE", state / "throttled.json")))
 
     @property
     def armed_file(self) -> Path:

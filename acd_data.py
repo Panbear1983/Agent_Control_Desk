@@ -166,6 +166,7 @@ class Paths:
     homes: Optional[Callable] = None       # (profiles, names, now) -> profile -> acd_sessions.HomeView (read-only)
     voicewatch: Optional[Callable] = None  # (now) -> acd_voicewatch.WatchView: the last voice check's file (read-only)
     reach: Optional[Callable] = None       # () -> profile -> "window" / "background" (voice_reach.py; shown only)
+    fallback: Optional[Callable] = None    # () -> modelcfg.DeskView: fallback types and the marks (read-only)
 
     @classmethod
     def default(cls) -> "Paths":
@@ -180,7 +181,18 @@ class Paths:
             team_room_code=Path(env("ACD_TEAM_ROOM_CODE", HOME / "GitHub/Team_Room/team_room.py")),
             grid=_grid_default(), lights=_lights_default(), mounts=_mounts_default(),
             voice_check=_voice_check_default(), windows=_windows_default(), groups=_groups_default(),
-            homes=_homes_default(), voicewatch=_voicewatch_default(), reach=_reach_default())
+            homes=_homes_default(), voicewatch=_voicewatch_default(), reach=_reach_default(),
+            fallback=_fallback_default())
+
+
+def _fallback_default() -> Optional[Callable]:
+    """Each agent's fallback type (Linear / Split) and the marks (modelcfg: models.toml and ~/.voice_desk/acd/
+    throttled.json), read-only. No profile is read for it."""
+    try:
+        import modelcfg
+        return lambda: modelcfg.desk_view()
+    except Exception:                               # noqa: BLE001  the desk still opens without it
+        return None
 
 
 def _voicewatch_default() -> Optional[Callable]:
@@ -774,6 +786,8 @@ class AgentView:
     home: Any = None                                  # acd_sessions.HomeView: its home session picture (None = not read)
     mic_repair: str = ""                              # the voice check: why its window's stuck microphone may be
                                                       # repaired by a restart (acd_micfix; m on the desk); "" = not
+    fallback: Any = None                              # modelcfg.AgentFallback: Linear / Split and what it runs on under
+                                                      # today's marks (None = not in models.toml, or not read)
 
     @property
     def model_status(self) -> str:
@@ -966,6 +980,7 @@ class Snapshot:
     groups: tuple = ()                                # GroupView rows: the hand-added Telegram groups (acd_groups.py)
     voicewatch: Any = None                            # acd_voicewatch.WatchView: the last voice check (None = not read)
     reach: dict = field(default_factory=dict)         # profile -> where voice reaches it (voice_reach.py), shown only
+    fallback: Any = None                              # modelcfg.DeskView: fallback types and marks (None = not read)
 
 
 @dataclass(frozen=True)
@@ -1631,6 +1646,14 @@ def collect(paths: Paths, reader: Optional[LogReader] = None, yaml_loader: Calla
             vcheck = paths.voice_check()
         except Exception as e:                      # noqa: BLE001  a failed check must never take the desk down
             vcheck = VoiceCheck(None, error=str(e)[:120] or type(e).__name__)
+    fallback = None
+    if paths.fallback is not None:                  # models.toml and the marks (modelcfg.desk_view): read only
+        try:
+            fallback = paths.fallback()
+        except Exception as e:                      # noqa: BLE001  a failed read must never take the desk down
+            problems.append(f"the fallback types (models.toml) could not be read ({type(e).__name__})")
+    if fallback is not None:
+        views_t = tuple(dataclasses.replace(v, fallback=fallback.agents.get(v.profile)) for v in views_t)
     return Snapshot(views_t, others, warnings(views_t, problems, desk, watch, lights, others=others, voice=vcheck,
                                               voicewatch=watchv),
                     room, now,
@@ -1641,7 +1664,7 @@ def collect(paths: Paths, reader: Optional[LogReader] = None, yaml_loader: Calla
                     watch_paused=bool(watch.paused) if watch is not None else False,
                     watch_notes=tuple(watch.notes) if watch is not None else (),
                     lights=lights, allowance_read=usage is not None and bool(usage), voice_check=vcheck, groups=groups,
-                    voicewatch=watchv, reach=reach)
+                    voicewatch=watchv, reach=reach, fallback=fallback)
 
 
 def _count(n: int, one: str, many: str) -> str:

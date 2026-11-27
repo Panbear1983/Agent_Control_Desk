@@ -8,12 +8,17 @@
     .venv/bin/python -m modelcfg unthrottle claude      # ...and that it is back (add --apply to sync at once)
     check / sync --throttle WORD                        # the same for this one run, nothing recorded
 
-Two modes (models.toml explains every key):
-  ladder   the standard tier-based fallback ladder: main model (rung 1), then Antigravity Claude (2a), Antigravity
-           Gemini (2b), ChatGPT / Codex (3), NVIDIA Nemotron (4). Fixed: a throttle flag changes nothing.
-  dynamic  Kylie's Brain-vs-Hands split: the main model talks, delegation (helpers) and auxiliary.vision run on their
-           own models. When a service or model family is flagged throttled, the agent falls back to the ladder and
-           main, fallback_providers, delegation and vision all move away from what is throttled.
+Two fallback types (models.toml explains every key):
+  linear   "Linear fallback": the standard tier-based ladder, main model (rung 1), then Antigravity Claude (2a),
+           Antigravity Gemini (2b), ChatGPT / Codex (3), NVIDIA Nemotron (4). Fixed: a throttle flag changes nothing.
+  split    "Split fallback" (Kylie): the main model (the Brain) talks, delegation (helpers) and auxiliary.vision (the
+           Hands) run on their own models. When a service or model family is marked out (throttled), main,
+           fallback_providers, delegation and vision all move away from it: main to the ladder's first free rung,
+           helpers and vision to their first free spare. The model is NOT picked per message: it changes only when
+           a service is marked out or back.
+
+The desk (acd.py, key o) calls desk_view() to show each agent's type and the marks, preview_mark() for the dry run
+and apply_mark() to record the mark and write the profiles through apply() below.
 
 The same safety as voicecfg (and acd_edit, whose backups-list writer is reused): only the managed lines change and
 every comment stays; the file must read through Hermes' own parser before it is touched; a dated backup goes to
@@ -49,7 +54,9 @@ BACKUPS = voicecfg.BACKUPS
 THROTTLE_FILE = Path(os.environ.get("ACD_THROTTLE_FILE",
                                     Path(os.environ.get("ACD_STATE", S.STATE_DIR / "acd")) / "throttled.json"))
 
-MODES = ("ladder", "dynamic")
+MODES = ("linear", "split")
+MODE_WORDS = {"linear": "Linear fallback", "split": "Split fallback"}       # how the desk and status say them
+MODE_SHORT = {"linear": "Linear", "split": "Split"}
 RUNGS = D.LADDER_KEYS                                   # ag_claude, ag_gemini, codex, nvidia (the standard order)
 EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")    # Hermes' VALID_REASONING_EFFORTS
 FAMILIES = ("claude", "gemini", "gpt", "nemotron")
@@ -139,7 +146,7 @@ def parse(data: dict) -> Blueprint:
             raise BlueprintError(f"models.toml {where} is not a table")
         if set(a) - AGENT_KEYS:
             raise BlueprintError(f"models.toml {where}: unknown key(s) {', '.join(sorted(set(a) - AGENT_KEYS))}")
-        mode = a.get("mode", "ladder")
+        mode = a.get("mode", "linear")
         if mode not in MODES:
             raise BlueprintError(f"models.toml {where}: mode must be one of {', '.join(MODES)}, found {mode!r}")
         main = _choice(a.get("model"), f"{where} model")
@@ -158,8 +165,8 @@ def parse(data: dict) -> Blueprint:
             ladder.append((k, _rung_choice(c, k, f"{where} {k}")))
         deleg = _choice(a["delegation"], f"{where} delegation") if "delegation" in a else None
         vision = _choice(a["vision"], f"{where} vision") if "vision" in a else None
-        if mode == "dynamic" and (deleg is None or vision is None):
-            raise BlueprintError(f"models.toml {where}: a dynamic agent needs both delegation and vision (its Hands)")
+        if mode == "split" and (deleg is None or vision is None):
+            raise BlueprintError(f"models.toml {where}: a split agent needs both delegation and vision (its Hands)")
 
         def spares(key: str, default: list[Choice]) -> list[Choice]:
             if key not in a:
@@ -168,9 +175,19 @@ def parse(data: dict) -> Blueprint:
                 raise BlueprintError(f"models.toml {where}: {key} must be a list")
             return [_choice(v, f"{where} {key}[{n}]") for n, v in enumerate(a[key])]
 
-        plans[prof] = Plan(prof, mode, main, effort, ladder, deleg, vision,
-                           spares("delegation_spares", [c for _, c in ladder]),
-                           spares("vision_spares", [c for k, c in ladder if k != "nvidia"]))
+        one = Plan(prof, mode, main, effort, ladder, deleg, vision,
+                   spares("delegation_spares", [c for _, c in ladder]),
+                   spares("vision_spares", [c for k, c in ladder if k != "nvidia"]))
+        if mode == "split":
+            # one service marked out must never leave the helpers or picture reading with nothing: each of them needs
+            # a spare on a service other than its own (Kylie 2026-11-27, review round 1)
+            for what, c, sp in (("delegation", one.delegation, one.delegation_spares),
+                                ("vision", one.vision, one.vision_spares)):
+                if c is not None and not any(s.provider != c.provider for s in sp):
+                    raise BlueprintError(f"models.toml {where}: {what}_spares needs at least one model on a service "
+                                         f"other than {c.provider}, so one service marked out never leaves "
+                                         f"{what} with nothing")
+        plans[prof] = one
     return Blueprint(base, plans)
 
 
@@ -218,6 +235,15 @@ def hit(c: Optional[Choice], throttled: set[str]) -> str:
     return ""
 
 
+def normalise(throttled: dict[str, str], known: set[str]) -> dict[str, str]:
+    """Every mark in its one written form (canon), so effective() never sees an alias it would not match
+    ("Antigravity" -> the full service name). A word that names nothing raises BlueprintError: never ignored."""
+    out: dict[str, str] = {}
+    for w, since in throttled.items():
+        out.setdefault(canon(w, known), since)
+    return out
+
+
 def read_throttled(path: Path = THROTTLE_FILE) -> dict[str, str]:
     """word -> since (ISO time), from the desk's own state file. Missing or unreadable = nothing throttled."""
     try:
@@ -245,22 +271,51 @@ class Want:
     vision: Optional[Choice] = None
     hits: list[str] = field(default_factory=list)       # throttle words that changed something for this agent
     notes: list[str] = field(default_factory=list)
+    stranded: list[str] = field(default_factory=list)   # split: "helpers" / "picture reading" with no live model left
+    main_dead: bool = False                             # split: the main model is marked out and so is every rung
+
+    @property
+    def kind(self) -> str:
+        return MODE_WORDS[self.mode]
+
+    @property
+    def dangers(self) -> list[str]:
+        """Why this state must not be written (validator round 0, 2026-11-27): no live main model, no live helpers or
+        picture reading, or no backup at all. A linear agent never changes, so it has none."""
+        if self.mode != "split" or not self.hits:
+            return []
+        out = []
+        if self.main_dead:
+            out.append(f"no live main model: {self.main.words()} is marked out and so is every rung of the ladder")
+        out += [f"no live model for {what}: it and every spare are marked out" for what in self.stranded]
+        if not self.fallback:
+            if self.main.provider == "nvidia":
+                out.append(f"the main model falls to {self.main.words()} with NO backup behind it")
+            else:
+                out.append("no backup at all: every other rung is marked out")
+        return out
 
     @property
     def state(self) -> str:
-        if self.mode == "ladder":
-            return "fixed ladder"
-        return f"throttled ({', '.join(self.hits)})" if self.hits else "normal (Brain and Hands split)"
+        if self.mode == "linear":
+            return f"{self.kind} (fixed order: a mark-out changes nothing)"
+        if self.dangers:
+            return f"{self.kind}, UNSAFE: {'; '.join(self.dangers)} (marked out: {', '.join(self.hits)})"
+        if self.hits:
+            return f"{self.kind}, rerouted (marked out: {', '.join(self.hits)})"
+        return f"{self.kind}, normal (Brain and Hands split)"
 
 
 def effective(plan: Plan, throttled: set[str]) -> Want:
-    """What the agent should run on, given what is throttled. A ladder agent is always its blueprint."""
+    """What the agent should run on, given what is throttled (marked out). A linear agent is always its blueprint."""
     rungs = [c for _, c in plan.ladder]
-    if plan.mode == "ladder" or not throttled:
+    throttled = {canon(w) for w in throttled}           # aliases ("Antigravity", "codex") in their one written form
+    if plan.mode == "linear" or not throttled:
         return Want(plan.profile, plan.mode, plan.main, plan.effort, [c for c in rungs if c != plan.main],
                     plan.delegation, plan.vision)
     hits: list[str] = []
     notes: list[str] = []
+    stranded: list[str] = []
 
     def note_hit(c: Choice) -> None:
         w = hit(c, throttled)
@@ -268,19 +323,22 @@ def effective(plan: Plan, throttled: set[str]) -> Want:
             hits.append(w)
 
     main = plan.main
+    main_dead = False
     if hit(main, throttled):
         note_hit(main)
         free = [c for c in rungs if not hit(c, throttled)]
         if free:
             main = free[0]
-            notes.append(f"main model: {plan.main.words()} is throttled, so {main.words()} (the ladder's first free rung)")
+            notes.append(f"main model: {plan.main.words()} is marked out, so {main.words()} (the ladder's first free "
+                         "rung)")
         else:
-            notes.append(f"main model: every rung is throttled, so {plan.main.words()} stays")
+            main_dead = True
+            notes.append(f"main model: every rung is marked out, so {plan.main.words()} stays")
     fallback = []
     for c in rungs:
         if hit(c, throttled):
             note_hit(c)
-            notes.append(f"backup {c.words()} left out (throttled)")
+            notes.append(f"backup {c.words()} left out (marked out)")
         elif c != main:
             fallback.append(c)
 
@@ -290,14 +348,16 @@ def effective(plan: Plan, throttled: set[str]) -> Want:
         note_hit(c)
         free = [s for s in spares if not hit(s, throttled)]
         if not free:
-            notes.append(f"{what}: {c.words()} is throttled and every spare is too, so it stays")
+            stranded.append(what.split(" (")[0])
+            notes.append(f"{what}: {c.words()} is marked out and so is every spare: NO LIVE MODEL LEFT, it stays "
+                         "on the marked-out one")
             return c
-        notes.append(f"{what}: {c.words()} is throttled, so {free[0].words()}")
+        notes.append(f"{what}: {c.words()} is marked out, so {free[0].words()}")
         return free[0]
 
     deleg = reroute(plan.delegation, plan.delegation_spares, "helpers (delegation)")
     vision = reroute(plan.vision, plan.vision_spares, "picture reading (auxiliary.vision)")
-    return Want(plan.profile, plan.mode, main, plan.effort, fallback, deleg, vision, hits, notes)
+    return Want(plan.profile, plan.mode, main, plan.effort, fallback, deleg, vision, hits, notes, stranded, main_dead)
 
 
 def wants(w: Want) -> list[tuple[str, Any]]:
@@ -402,7 +462,7 @@ def collect(bp: Blueprint, profiles: Path = PROFILES, rules: Optional[dict] = No
             agents_cfg = A.load()
         except (OSError, ValueError):
             agents_cfg = None
-    throttled = dict(throttled or {})
+    throttled = normalise(dict(throttled or {}), bp.providers())
     report = Report([], {}, {}, [], throttled)
     for prof, plan in bp.agents.items():
         label = f"{D.display_name(prof, agents_cfg, None)} ({prof})"
@@ -496,10 +556,24 @@ def _read_back(path: Path, items: list[Item], loader: Optional[Loader]) -> list[
     return bad
 
 
+def dangers(report: Report) -> list[str]:
+    """Every agent's unsafe state in words ("Kylie (assistant): no live model for picture reading ..."): sync refuses
+    to write while there is any, unless forced."""
+    return [f"{report.labels[p]}: {d}" for p, w in report.wants.items() for d in w.dangers]
+
+
+REFUSED = "REFUSED, nothing written"
+
+
 def apply(report: Report, backup_dir: Optional[Path] = None, loader: Optional[Loader] = None,
-          now: Optional[_dt.datetime] = None) -> tuple[list[str], list[str]]:
+          now: Optional[_dt.datetime] = None, force: bool = False) -> tuple[list[str], list[str]]:
     """Back up then write every file that drifts. Returns (done, errors). A file Hermes cannot read as it stands is
-    left alone; a file that does not read back right is put back exactly as it was at once."""
+    left alone; a file that does not read back right is put back exactly as it was at once. Nothing at all is written
+    while a split agent would be left with no live main model, helpers or picture reading, or no backup (force=True,
+    the command line's --force, overrides)."""
+    unsafe = dangers(report)
+    if unsafe and not force:
+        return [], [f"{REFUSED}: {d}" for d in unsafe]
     now = now or _dt.datetime.now()
     backup_dir = Path(backup_dir or BACKUPS / f"{now:%Y-%m-%d}-modelcfg")
     done: list[str] = []
@@ -529,6 +603,9 @@ def apply(report: Report, backup_dir: Optional[Path] = None, loader: Optional[Lo
                 n += 1
                 bak = bak.with_name(f"{path.parent.name}-config.{now:%H%M%S}.{n}.yaml")
         shutil.copy2(path.resolve(), bak)
+        if path.read_text(encoding="utf-8") != old:     # once more, between the backup and the write
+            errors.append(f"{path}: changed while syncing, left alone (run sync again)")
+            continue
         try:
             voicecfg._atomic_write(path, new)
         except OSError as exc:
@@ -536,12 +613,272 @@ def apply(report: Report, backup_dir: Optional[Path] = None, loader: Optional[Lo
             continue
         bad = _read_back(path, its, loader)
         if bad:
-            voicecfg._atomic_write(path, old)
+            try:
+                voicecfg._atomic_write(path, old)
+            except OSError as exc:
+                errors.append(f"{path}: did NOT read back right ({'; '.join(bad)}) and could NOT be put back "
+                              f"({exc.strerror or exc}). Copy the backup over it by hand: {bak}")
+                continue
             errors.append(f"{path}: put back from the backup, the written file did not read back right: "
                           f"{'; '.join(bad)}")
             continue
         done.append(f"{path}  (backup: {bak})")
     return done, errors
+
+
+# ---- the desk: what it shows, and its mark-out / mark-back control (acd.py, key o) ------------------------------
+SERVICE_ORDER = ("anthropic", D.AGY, "openai-codex", "nvidia")      # the order the desk offers services in
+
+
+def word_words(word: str) -> str:
+    """A mark word in plain words: "Antigravity", "every Claude model", "Claude on Antigravity"."""
+    family_name = {"claude": "Claude", "gemini": "Gemini", "gpt": "GPT", "nemotron": "Nemotron"}
+    if ":" in word:
+        prov, fam = word.split(":", 1)
+        return f"{family_name.get(fam, fam)} on {D.service_name(prov, short=True)}"
+    if word in FAMILIES:
+        return f"every {family_name[word]} model (on any service)"
+    return D.service_name(word)
+
+
+@dataclass(frozen=True)
+class AgentFallback:
+    """One agent's fallback as the desk shows it. Read from models.toml and the marks only: no profile is read."""
+    profile: str
+    mode: str                                   # linear / split
+    kind: str                                   # "Linear fallback" / "Split fallback"
+    state: str                                  # Want.state, in words
+    main: str
+    backups: str
+    helpers: str = ""
+    vision: str = ""
+    notes: tuple = ()
+    hits: tuple = ()                            # marks that move something for this agent right now
+    stranded: tuple = ()                        # "helpers" / "picture reading" with no live model left
+    dangers: tuple = ()                         # why this state must not be written (Want.dangers)
+    locked: bool = False                        # listed here but model_locked in acd_rules.toml: never written
+
+    @property
+    def short(self) -> str:
+        return MODE_SHORT[self.mode]
+
+
+@dataclass(frozen=True)
+class DeskView:
+    agents: dict                                # profile -> AgentFallback
+    throttled: dict                             # word -> since: the marks, as recorded
+    services: tuple = ()                        # (word, words): what the desk offers to mark out or back
+    error: str = ""                             # models.toml could not be read: said, nothing else shown
+
+
+def desk_view(models: Optional[Path] = None, rules_path: Path = RULES, throttle_file: Optional[Path] = None,
+              rules: Optional[dict] = None) -> DeskView:
+    """Each agent's fallback type and what it runs on under today's marks. Read-only; never reads a profile."""
+    throttle_file = Path(throttle_file or THROTTLE_FILE)
+    marks = read_throttled(throttle_file)
+    try:
+        bp = load(models)
+    except (OSError, BlueprintError) as exc:
+        return DeskView({}, marks, (), f"models.toml could not be read ({str(exc)[:160]})")
+    if rules is None:
+        try:
+            rules = D.load_rules(rules_path)
+        except (OSError, ValueError):
+            rules = {}
+    known, good, bad = bp.providers(), {}, []
+    for word, since in marks.items():
+        try:
+            good.setdefault(canon(word, known), since)
+        except BlueprintError:
+            bad.append(word)
+    marks = good
+    out = {}
+    for prof, one in bp.agents.items():
+        w = effective(one, set(marks))
+        out[prof] = AgentFallback(
+            prof, one.mode, w.kind, w.state, w.main.words() + (f", {w.effort} effort" if w.effort else ""),
+            E.pairs_words([c.pair() for c in w.fallback]), w.delegation.words() if w.delegation else "",
+            w.vision.words() if w.vision else "", tuple(w.notes), tuple(w.hits), tuple(w.stranded),
+            tuple(w.dangers),
+            bool(D.rules_for(rules, prof).get("model_locked")))
+    provs = bp.providers()
+    order = [p for p in SERVICE_ORDER if p in provs] + sorted(provs - set(SERVICE_ORDER))
+    return DeskView(out, marks, tuple((p, word_words(p)) for p in order),
+                    f"the marks file names something models.toml does not know ({', '.join(bad)}); it is left out"
+                    if bad else "")
+
+
+@dataclass
+class MarkPlan:
+    """What marking one service (or model family) out or back would do. Made by preview_mark: nothing written."""
+    word: str
+    out: bool                                   # True = mark out, False = mark back
+    before: dict                                # the marks now
+    after: dict                                 # the marks after
+    at: _dt.datetime                            # when the preview was made (apply writes the same texts)
+    report: Report                              # every managed setting under `after`
+    before_report: Report                       # ... and under `before`
+    changes: dict                               # path -> (old, new): what apply would write
+    problems: list                              # settings that cannot be synced, in words
+    lines: list                                 # per agent, in plain words: what moves
+    already: list                               # settings that differ from models.toml already, before this mark
+    dangers: list = field(default_factory=list)     # why apply would refuse (dangers(report))
+
+    @property
+    def verb(self) -> str:
+        return "out" if self.out else "back"
+
+    @property
+    def words(self) -> str:
+        return word_words(self.word)
+
+    @property
+    def nothing(self) -> bool:
+        return self.before == self.after and not self.changes
+
+    def diff(self) -> list[str]:
+        out: list[str] = []
+        for path, (old, new) in self.changes.items():
+            out.append(f"{path.parent.name}/config.yaml:")
+            out += ["  " + ln for ln in E.diff_lines(old, new)]
+        return out
+
+
+def _moves(label: str, b: Want, a: Want) -> list[str]:
+    moved = []
+    if b.main != a.main:
+        moved.append(f"main model {b.main.words()} -> {a.main.words()}")
+    if b.fallback != a.fallback:
+        moved.append(f"backups {E.pairs_words([c.pair() for c in b.fallback])} -> "
+                     f"{E.pairs_words([c.pair() for c in a.fallback])}")
+    if b.delegation != a.delegation and b.delegation and a.delegation:
+        moved.append(f"helpers {b.delegation.words()} -> {a.delegation.words()}")
+    if b.vision != a.vision and b.vision and a.vision:
+        moved.append(f"picture reading {b.vision.words()} -> {a.vision.words()}")
+    return [f"{label}: " + "; ".join(moved)] if moved else []
+
+
+def preview_mark(word: str, out: bool, *, models: Optional[Path] = None, profiles: Path = PROFILES,
+                 rules_path: Path = RULES, throttle_file: Optional[Path] = None, now: Optional[_dt.datetime] = None,
+                 agents_cfg: Optional[dict] = None) -> MarkPlan:
+    """The dry run of marking `word` out (or back): what each agent would run on, and every line that would change.
+    Reads models.toml, the marks and the profiles; writes nothing. Raises BlueprintError for a word or a
+    models.toml it cannot use."""
+    throttle_file = Path(throttle_file or THROTTLE_FILE)
+    now = now or _dt.datetime.now()
+    bp = load(models)
+    w = canon(word, bp.providers())
+    try:
+        rules = D.load_rules(rules_path)
+    except (OSError, ValueError) as exc:
+        raise BlueprintError(f"the talk rules ({rules_path}) cannot be read for model_locked: {exc}") from exc
+    before = normalise(read_throttled(throttle_file), bp.providers())
+    after = dict(before)
+    if out:
+        after.setdefault(w, now.isoformat(timespec="seconds"))
+    else:
+        after.pop(w, None)
+    rep_before = collect(bp, profiles, rules, before, agents_cfg)
+    rep = collect(bp, profiles, rules, after, agents_cfg)
+    lines: list[str] = []
+    for prof, a in rep.wants.items():
+        lines += _moves(rep.labels[prof], rep_before.wants[prof], a)
+    linear = [rep.labels[p].split(" (")[0] for p, a in rep.wants.items() if a.mode == "linear"]
+    if linear:
+        lines.append(f"{', '.join(linear)}: {MODE_WORDS['linear']}, nothing moves (a fixed order; Hermes itself "
+                     "steps past a rung that fails)")
+    return MarkPlan(w, out, before, after, now, rep, rep_before, plan(rep, now),
+                    [describe(i).strip() for i in drift(rep.items) if i.problem], lines,
+                    [describe(i).strip() for i in drift(rep_before.items)], dangers(rep))
+
+
+@dataclass
+class MarkResult:
+    ok: bool
+    said: list                                  # plain lines: what was done, or why nothing was
+    done: list = field(default_factory=list)    # files written, each with its backup
+    errors: list = field(default_factory=list)
+    recorded: bool = False                      # the marks file now says `after`
+    written: list = field(default_factory=list)     # profiles whose settings file was written and read back
+
+
+def apply_mark(mp: MarkPlan, *, models: Optional[Path] = None, profiles: Path = PROFILES, rules_path: Path = RULES,
+               throttle_file: Optional[Path] = None, backup_dir: Optional[Path] = None,
+               loader: Optional[Loader] = None, agents_cfg: Optional[dict] = None) -> MarkResult:
+    """Do what the dry run showed, and nothing else: record the mark, then write the profiles through apply() (backup
+    first, atomic write, read back with Hermes' own parser, put back if anything did not land). Refuses if the marks
+    or any settings file changed since the dry run. If not a single file could be written, the mark is put back too,
+    so the marks never say something the profiles do not."""
+    throttle_file = Path(throttle_file or THROTTLE_FILE)
+    said = [f"{mp.words} marked {mp.verb}."]
+    try:
+        bp = load(models)
+        rules = D.load_rules(rules_path)
+        marks = normalise(read_throttled(throttle_file), bp.providers())
+    except (OSError, ValueError) as exc:                # BlueprintError is a ValueError
+        return MarkResult(False, [f"Nothing written: {exc}"])
+    if marks != mp.before:
+        return MarkResult(False, ["Nothing written: the marks changed since the dry run "
+                                  f"(now: {throttled_words(marks)}). Look again."])
+    rep = collect(bp, profiles, rules, mp.after, agents_cfg)
+    unsafe = dangers(rep)
+    if unsafe:                                          # the desk has no force: it only ever shows these
+        return MarkResult(False, [f"{REFUSED}: {d}" for d in unsafe])
+    fresh = plan(rep, mp.at)
+    if {p: n for p, (_, n) in fresh.items()} != {p: n for p, (_, n) in mp.changes.items()}:
+        return MarkResult(False, ["Nothing written: a settings file or models.toml changed since the dry run. "
+                                  "Look again."])
+    recorded = False
+    if mp.after != mp.before:
+        write_throttled(throttle_file, mp.after)
+        recorded = True
+        said.append(f"Recorded in {throttle_file}: {throttled_words(mp.after)} marked out.")
+    done, errors = apply(rep, backup_dir, loader, mp.at)
+    if errors and not done and recorded:
+        write_throttled(throttle_file, mp.before)
+        recorded = False
+        said = [f"{mp.words} was NOT marked {mp.verb}: no settings file could be written, so the mark was put back "
+                "as well."]
+    written = sorted({Path(d.split("  (backup:")[0]).parent.name for d in done})
+    if done:
+        said.append(NEEDS)
+    elif not errors:
+        said.append("No settings file needed a change.")
+    return MarkResult(not errors, said, done, errors, recorded, written)
+
+
+def watcher_entries(mp: MarkPlan, written: list, who: str, now: Optional[_dt.datetime] = None) -> list[dict]:
+    """The desk's own watcher (acd_watch) expects each model and backup to stay as the desk last saved it. After the
+    desk writes a mark through modelcfg, these "accept" lines (the watcher's own kind, never undone by u) tell it the
+    new values are the desk's, so it neither paints them red nor puts the old ones back."""
+    now = now or _dt.datetime.now()
+    out = []
+    for prof in written:
+        items = {i.key: i for i in mp.report.items if i.profile == prof}
+        label = mp.report.labels.get(prof, prof)
+        why = f"(Agent Control Desk: {mp.words} marked {mp.verb}, through modelcfg)"
+
+        def add(key: str, before: Any, after: Any, what: str) -> None:
+            out.append({"id": f"{now:%Y%m%d-%H%M%S}-{prof}-modelcfg-{len(out)}", "ts": now.timestamp(), "who": who,
+                        "kind": "accept", "profile": prof, "key": key, "what": f"{label}: {what} {why}",
+                        "before": before, "after": after, "ok": True})
+        m = items.get("model.default")
+        if m is not None and not _same(m.have, m.want):
+            add("model", m.have, m.want, f"language model is {m.want}")
+        e = items.get("agent.reasoning_effort")
+        if e is not None and not _same(e.have, e.want):
+            add("effort", e.have, e.want, f"thinking effort is {e.want}")
+        lst = items.get(LIST_KEY)
+        if lst is not None and not _same(lst.have, lst.want):
+            have = [tuple(p) for p in lst.have or ()]
+            want = [tuple(p) for p in lst.want]
+            for p in have:
+                if p not in want:
+                    add(f"backup|{p[0]}|{p[1]}", True, False, f"backup {E.pair_words(p)} is off")
+            for p in want:
+                if p not in have:
+                    add(f"backup|{p[0]}|{p[1]}", False, True, f"backup {E.pair_words(p)} is on")
+    return out
 
 
 # ---- the command ---------------------------------------------------------------------------------------------
@@ -558,13 +895,14 @@ def describe(i: Item) -> str:
     return f"  {i.label}  {i.key} ({where}): is {_show(i.key, i.have)}, models.toml says {_show(i.key, i.want)}"
 
 
+def throttled_words(throttled: dict[str, str]) -> str:
+    if not throttled:
+        return "nothing"
+    return ", ".join(f"{w} (since {s})" if s else w for w, s in sorted(throttled.items()))
+
+
 def status_lines(report: Report) -> list[str]:
-    out = []
-    if report.throttled:
-        out.append("Throttled now: " + ", ".join(f"{w} (since {s})" if s else w
-                                                  for w, s in sorted(report.throttled.items())))
-    else:
-        out.append("Throttled now: nothing")
+    out = [f"Marked out (throttled) now: {throttled_words(report.throttled)}"]
     for prof, w in report.wants.items():
         out.append(f"{report.labels[prof]}: {w.state}")
         out.append(f"    main      {w.main.words()}" + (f", {w.effort} effort" if w.effort else ""))
@@ -582,7 +920,7 @@ def status_lines(report: Report) -> list[str]:
 def _mode_notes(report: Report) -> None:
     for prof, w in report.wants.items():
         if w.hits:
-            print(f"{report.labels[prof]} is in {w.state} mode:")
+            print(f"{report.labels[prof]}: {w.state}")
             for n in w.notes:
                 print(f"    {n}")
     for prof in report.locked:
@@ -605,13 +943,16 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--rules", type=Path, default=RULES, help="acd_rules.toml (for model_locked)")
     ap.add_argument("--throttle-file", type=Path, default=THROTTLE_FILE, help="where throttle flags are recorded")
     ap.add_argument("--backup-dir", type=Path, default=None, help="sync --apply: where backups go")
+    ap.add_argument("--force", action="store_true",
+                    help="sync --apply / throttle --apply: write even when a split agent would be left with no live "
+                         "main model, helpers or picture reading, or no backup (refused without it)")
     args = ap.parse_args(argv)
 
     words: list[str] = []
     try:
         bp = load(args.models)
         known = bp.providers()
-        state = read_throttled(args.throttle_file)
+        state = normalise(read_throttled(args.throttle_file), known)
         if args.command in ("throttle", "unthrottle"):
             if not args.words:
                 print(f"Say what is {'throttled' if args.command == 'throttle' else 'back'}, e.g. "
@@ -633,23 +974,40 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     if args.command in ("throttle", "unthrottle"):
         now = _dt.datetime.now().isoformat(timespec="seconds")
+        new_state = dict(state)
         for w in words:
             if args.command == "throttle":
-                state.setdefault(w, now)
+                new_state.setdefault(w, now)
             else:
-                state.pop(w, None)
+                new_state.pop(w, None)
+        if args.apply and not args.force:
+            unsafe = dangers(collect(bp, args.profiles, rules, {**new_state, **extra}))
+            if unsafe:
+                for d in unsafe:
+                    print(f"{REFUSED}: {d}")
+                print("Nothing recorded and no settings file written. --force overrides.")
+                return 1
+        state = new_state
         write_throttled(args.throttle_file, state)
-        print(f"Recorded in {args.throttle_file}: " + (", ".join(sorted(state)) + " throttled." if state
-                                                        else "nothing is throttled."))
+        print(f"Recorded in {args.throttle_file}: " + (", ".join(sorted(state)) + " throttled (marked out)."
+                                                        if state else "nothing is throttled."))
         args.command = "sync"                           # then show (or, with --apply, make) what follows from it
 
     throttled = {**state, **extra}
     report = collect(bp, args.profiles, rules, throttled)
     files = sorted({str(i.path) for i in report.items})
     off = drift(report.items)
+    unsafe = dangers(report)
+
+    def loud() -> None:
+        for d in unsafe:
+            print(f"DANGER {d}")
+        if unsafe:
+            print("sync --apply refuses to write this (--force overrides).")
 
     if args.command == "status":
         print("\n".join(status_lines(report)))
+        loud()
         return 0
 
     if args.command == "check":
@@ -657,11 +1015,13 @@ def main(argv: Optional[list[str]] = None) -> int:
             print(f"No drift: {len(report.items)} model settings in {len(files)} files match models.toml"
                   + (f" (throttled: {', '.join(sorted(throttled))})." if throttled else "."))
             _mode_notes(report)
-            return 0
+            loud()
+            return 1 if unsafe else 0
         print("Differences between models.toml and the live settings:")
         for i in off:
             print(describe(i))
         _mode_notes(report)
+        loud()
         print(f"{len(off)} differences. `python -m modelcfg sync --dry-run` shows the fix.")
         return 1
 
@@ -669,18 +1029,19 @@ def main(argv: Optional[list[str]] = None) -> int:
     if not args.apply:
         changes = plan(report)
         _mode_notes(report)
+        loud()
         if not changes and not problems:
             print(f"No changes: {len(report.items)} model settings in {len(files)} files already match models.toml.")
-            return 0
+            return 1 if unsafe else 0
         for path, (old, new) in changes.items():
             sys.stdout.writelines(difflib.unified_diff(old.splitlines(keepends=True), new.splitlines(keepends=True),
                                                        str(path), f"{path} (after sync)", n=1))
         for i in problems:
             print("cannot sync:" + describe(i))
         print(f"{len(changes)} files would change. Run `python -m modelcfg sync --apply` to write them (backups first).")
-        return 0 if not problems else 1
+        return 0 if not problems and not unsafe else 1
     _mode_notes(report)
-    done, errors = apply(report, args.backup_dir, default_loader())
+    done, errors = apply(report, args.backup_dir, default_loader(), force=args.force)
     for d in done:
         print(f"wrote {d}")
     for e in errors:

@@ -520,23 +520,35 @@ voicecfg check` lists them all).
 
 **Language models and backups: `models.toml`.** The one place for which model every Hermes agent runs on,
 how hard it thinks, and the order it falls back in (rung 1 its own model, then Claude on Antigravity, Gemini on
-Antigravity, ChatGPT, NVIDIA Nemotron). Jarvis, Builder, Esther and Wanna Buffet keep that fixed ladder. Kylie
-runs a split: her main model talks, while her helpers and her picture reading run on their own models; when a
-service or model family runs out of allowance, flag it and she moves everything away from it:
+Antigravity, ChatGPT, NVIDIA Nemotron). Each agent has one of two fallback types:
+
+- **Linear fallback** (Jarvis, Builder, Esther, Wanna Buffet): that ladder in a fixed order. Marking a service out
+  changes nothing for them; Hermes itself steps past a rung that fails.
+- **Split fallback** (Kylie): her main model (Claude Opus via the Claude subscription) talks, while her helpers and
+  her picture reading (Claude Sonnet via the Claude subscription) run on their own models. When a service or model
+  family is marked out, everything moves away from it: the main model to the ladder's first free rung, helpers and
+  picture reading to their first free spare. The model is never picked per message; it changes only when a service
+  is marked out or back.
 
 ```bash
 .venv/bin/python -m modelcfg check              # what differs from the live settings (read-only)
 .venv/bin/python -m modelcfg sync --dry-run     # the exact line changes it would make
 .venv/bin/python -m modelcfg sync --apply       # back up, write, re-read with Hermes' own parser
-.venv/bin/python -m modelcfg status             # each agent's mode and what it runs on
-.venv/bin/python -m modelcfg throttle claude    # flag Claude as out of allowance (add --apply to move Kylie now)
+.venv/bin/python -m modelcfg status             # each agent's fallback type and what it runs on
+.venv/bin/python -m modelcfg throttle claude    # mark Claude out (add --apply to move Kylie now)
 .venv/bin/python -m modelcfg unthrottle claude  # and back
 ```
 
+On the desk the **Fallback type** row shows Linear or Split for each agent (blue: moved by a mark; red: unsafe), the
+top strip says what is marked out, and `o` (or Enter on that row) marks a service out or back: a dry run first (what
+moves, and the exact line changes), and only an armed desk offers Y to write it.
+
 Same safety as `voicecfg`: only the model, effort, backups, helper and picture-reading lines change, a backup goes
 to `~/.hermes/profile-backups/<date>-modelcfg/` first, and a file is put back at once if Hermes cannot read the
-result. A model-locked agent (Simba, `acd_rules.toml`) is never touched. Nothing is restarted: new chats and job
-cards use a new model at once.
+result. A model-locked agent (Simba, `acd_rules.toml`) is never touched. A state that would leave Kylie with no live
+main model, no live helpers or picture reading, or no backup at all is shown red and refused (`--force` on the
+command line only). Nothing is restarted: new chats and job cards use a new model at once; an open terminal chat
+keeps the old one until a fresh chat is started.
 
 Esther keeps her own Kokoro voice everywhere: Voice Desk speaks her lines through her script
 (`command` in her block), with an Edge voice (`fallback`) only if Kokoro fails.
@@ -662,7 +674,7 @@ python3 docs/render_images.py          # PNGs + loop.gif (needs playwright + Pil
 | `agents.py` | reads `agents.toml` |
 | `voices.py` | which voice speaks for whom (from `agents.toml`) |
 | `voicecfg.py` | `python -m voicecfg check / sync`: keeps the Hermes profiles and Claude's voice file in step |
-| `models.toml`, `modelcfg.py` | every Hermes agent's model, effort and fallback ladder; `python -m modelcfg check / sync / throttle` |
+| `models.toml`, `modelcfg.py` | every Hermes agent's model, effort and fallback type (Linear / Split); `python -m modelcfg check / sync / throttle`; the desk's `o` key |
 | `settings.py` | every other adjustable value |
 | `receiver.py`, `start_receiver.sh`, `install_receiver.sh` | iPhone receiver and its login job |
 | `listener.py`, `start_listener.sh`, `install_listener.sh` | the always-on listener and its login job |
