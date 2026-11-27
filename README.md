@@ -518,6 +518,26 @@ nothing differs, and a red line in the top strip names the agents and writes out
 longer list ends "and N more") when a profile was hand-edited away from `agents.toml` (`.venv/bin/python -m
 voicecfg check` lists them all).
 
+**Language models and backups: `models.toml`.** The one place for which model every Hermes agent runs on,
+how hard it thinks, and the order it falls back in (rung 1 its own model, then Claude on Antigravity, Gemini on
+Antigravity, ChatGPT, NVIDIA Nemotron). Jarvis, Builder, Esther and Wanna Buffet keep that fixed ladder. Kylie
+runs a split: her main model talks, while her helpers and her picture reading run on their own models; when a
+service or model family runs out of allowance, flag it and she moves everything away from it:
+
+```bash
+.venv/bin/python -m modelcfg check              # what differs from the live settings (read-only)
+.venv/bin/python -m modelcfg sync --dry-run     # the exact line changes it would make
+.venv/bin/python -m modelcfg sync --apply       # back up, write, re-read with Hermes' own parser
+.venv/bin/python -m modelcfg status             # each agent's mode and what it runs on
+.venv/bin/python -m modelcfg throttle claude    # flag Claude as out of allowance (add --apply to move Kylie now)
+.venv/bin/python -m modelcfg unthrottle claude  # and back
+```
+
+Same safety as `voicecfg`: only the model, effort, backups, helper and picture-reading lines change, a backup goes
+to `~/.hermes/profile-backups/<date>-modelcfg/` first, and a file is put back at once if Hermes cannot read the
+result. A model-locked agent (Simba, `acd_rules.toml`) is never touched. Nothing is restarted: new chats and job
+cards use a new model at once.
+
 Esther keeps her own Kokoro voice everywhere: Voice Desk speaks her lines through her script
 (`command` in her block), with an Edge voice (`fallback`) only if Kokoro fails.
 
@@ -642,6 +662,7 @@ python3 docs/render_images.py          # PNGs + loop.gif (needs playwright + Pil
 | `agents.py` | reads `agents.toml` |
 | `voices.py` | which voice speaks for whom (from `agents.toml`) |
 | `voicecfg.py` | `python -m voicecfg check / sync`: keeps the Hermes profiles and Claude's voice file in step |
+| `models.toml`, `modelcfg.py` | every Hermes agent's model, effort and fallback ladder; `python -m modelcfg check / sync / throttle` |
 | `settings.py` | every other adjustable value |
 | `receiver.py`, `start_receiver.sh`, `install_receiver.sh` | iPhone receiver and its login job |
 | `listener.py`, `start_listener.sh`, `install_listener.sh` | the always-on listener and its login job |
