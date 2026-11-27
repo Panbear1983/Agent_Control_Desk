@@ -1,0 +1,101 @@
+# Agent Control Desk: the ONE place for every Hermes agent's language model and backups (the fallback ladder).
+#
+# The cards behind it (t_3d66da85, 2026-11-26/27; rework t_2eb99c5a, 2026-11-27): Agent_Control_Desk is the portable
+# source of truth for which model each agent runs on and what it falls back to. Change a value here, then
+#
+#     .venv/bin/python -m modelcfg check              # what differs from the live profiles (read-only); exit 1 on drift
+#     .venv/bin/python -m modelcfg sync --dry-run     # the exact line changes it would make, nothing written
+#     .venv/bin/python -m modelcfg sync --apply       # back up, write, read back with Hermes' own parser
+#     .venv/bin/python -m modelcfg status             # each agent's fallback type and what it runs on right now
+#     .venv/bin/python -m modelcfg throttle claude    # mark a service or model family out (throttled)
+#     .venv/bin/python -m modelcfg unthrottle claude  # ...and back (both: --apply to sync at once)
+#
+# The desk (./acd.sh) shows the same on its "Fallback type" row; o (or Enter on that row) marks a service out or back:
+# a dry run first, and only an armed desk writes.
+#
+# sync writes into ~/.hermes/profiles/<profile>/config.yaml: model.provider, model.default,
+# agent.reasoning_effort, fallback_providers and (when an agent has them here) delegation.provider/model and
+# auxiliary.vision.provider/model. Only those lines change; every comment and every other setting stays.
+# A dated backup goes to ~/.hermes/profile-backups/<date>-modelcfg/ first. Nothing is restarted: new chats and
+# job cards use a new model at once, open terminal chats keep the old one until a fresh chat is started.
+# A sync that would leave a split agent with no live main model, no live picture reading or helpers, or no backup at
+# all is refused (--force overrides, on the command line only).
+#
+# A profile that is model_locked in acd_rules.toml (Simba) is NEVER written, even if it is listed here.
+# Voices are not here: they live in agents.toml (voicecfg). The talk rules live in acd_rules.toml.
+#
+# Keys under [agents.<name>] are Hermes profile folder names.
+#   mode      "linear" = Linear fallback: the standard tier-based ladder in a fixed order (a mark-out changes nothing;
+#                        Hermes itself steps past a rung that fails)
+#             "split"  = Split fallback: the main model (the Brain) talks, helpers and picture reading (the Hands) run
+#                        on their own models; when a service or model family is marked out, main, backups, helpers and
+#                        vision move away from it (main to the ladder's first free rung, the Hands to their first free
+#                        spare). The model is never picked per message.
+#   model     rung 1, the main model: { provider = "...", model = "..." }
+#   effort    agent.reasoning_effort (none, minimal, low, medium, high, xhigh, max, ultra); left out = not managed
+#   ag_claude / ag_gemini / codex / nvidia
+#             this agent's model on that rung (a model name on the rung's own service), or false = rung off;
+#             left out = the [ladder] default below
+#   order     the order of the rungs, if not the standard one
+#   delegation, vision                  (split: required) the Hands: subagents, and auxiliary.vision
+#   delegation_spares, vision_spares    (split) what replaces a marked-out helper / vision model, first one that is
+#                                       not marked out wins; left out = the agent's ladder (vision: without NVIDIA).
+#                                       Each needs at least one model on another service than its own.
+#
+# A mark (throttle word) is a service (anthropic, antigravity, openai-codex, nvidia, ...), a model family (claude,
+# gemini, gpt, nemotron) or one family on one service, e.g. "antigravity:claude" (Antigravity's Claude allowance only).
+
+# The standard ladder (Peter, 2026-11-17: ONE order for every agent). Rung 1 is the agent's own main model.
+[ladder]
+ag_claude = { provider = "antigravity-subscription-directsdk", model = "claude-sonnet-5-5" }   # rung 2a
+ag_gemini = { provider = "antigravity-subscription-directsdk", model = "gemini-3.8-flash" }    # rung 2b
+codex = { provider = "openai-codex", model = "gpt-5.4-mini" }                                  # rung 3
+nvidia = { provider = "nvidia", model = "nvidia/nemotron-3.5-lightning-30b-a3b" }              # rung 4
+
+[agents.orchestrator]          # Jarvis
+mode = "linear"
+model = { provider = "anthropic", model = "claude-sonnet-5-5" }
+effort = "medium"
+
+[agents.builder]
+mode = "linear"
+model = { provider = "anthropic", model = "claude-opus-5-5" }
+effort = "high"
+# Peter 2026-11-19: Gemini Argon first (its own allowance), because the Claude/GPT allowance on Antigravity was
+# empty and Sonnet there shares it.
+ag_gemini = "gemini-4-argon"
+order = ["ag_gemini", "ag_claude", "codex", "nvidia"]
+
+[agents.assistant]             # Kylie
+mode = "split"
+# the Brain. Peter 2026-11-27: "Claude token refreshed, restored from Antigravity" (as the live profile has it)
+model = { provider = "anthropic", model = "claude-opus-5-5" }
+effort = "medium"
+# The Hands. Helpers as the live profile had them on 2026-11-27. The card suggested a cheaper routine model for
+# helpers (Gemini 3.8 Flash or GPT 5.4 mini): change this one line to switch.
+delegation = { provider = "anthropic", model = "claude-sonnet-5-5" }
+# Kylie 2026-11-27 (answering the validator): picture reading on Claude Sonnet via the Claude subscription, not on
+# Antigravity (out until about 3 Dec); Antigravity Gemini only as a later spare. The live profile still has Gemini 4
+# Argon High on Antigravity here, so `check` shows these two lines until a sync is approved.
+vision = { provider = "anthropic", model = "claude-sonnet-5-5" }
+delegation_spares = [
+    { provider = "antigravity-subscription-directsdk", model = "gemini-3.8-flash" },
+    { provider = "openai-codex", model = "gpt-5.4-mini" },
+    { provider = "antigravity-subscription-directsdk", model = "claude-sonnet-5-5" },
+    { provider = "nvidia", model = "nvidia/nemotron-3.5-lightning-30b-a3b" },
+]
+vision_spares = [
+    { provider = "openai-codex", model = "gpt-5.4-mini" },
+    { provider = "antigravity-subscription-directsdk", model = "gemini-3.8-flash" },
+]
+
+[agents.tax_angel_esther]      # Esther: meant to stay fixed on Claude Opus 5.5 (acd_rules.toml model_note)
+mode = "linear"
+model = { provider = "anthropic", model = "claude-opus-5-5" }
+effort = "medium"
+
+[agents.wanna-buffet]
+mode = "linear"
+model = { provider = "anthropic", model = "claude-opus-5-5" }
+effort = "medium"
+nvidia = "nvidia/nemotron-3-ultra-550b-a55b"     # as the live profile had it on 2026-11-27 (the standard is Lightning)

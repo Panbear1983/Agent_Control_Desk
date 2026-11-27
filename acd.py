@@ -27,6 +27,11 @@ blue a temporary override, red failed or changed behind the desk's back, grey of
   p  pause / resume the watcher
   m  restart an agent's window whose microphone is stuck (acd_micfix.py): offered only while the voice check says so
      (the agent's Home session cell is red "mic stuck"); asks first; an unarmed desk only shows the dry run
+  o  mark a service out or back (modelcfg, models.toml): the "Fallback type" row shows each agent's type, Linear
+     (a fixed order) or Split (Kylie: Brain and Hands on their own models), and the top strip what is marked out.
+     o (or Enter on that row) shows the dry run first: what moves and the exact line changes. Only an armed desk
+     offers Y, which records the mark and writes the profiles (backup, read-back, put back). A state with no live
+     main model, helpers or picture reading, or no backup, is shown red and never written.
   t  silent voice test (one agent or everyone; made to files and checked, never played)
   l  the listener: what the voice line is doing, mute / hush / new conversation / restart / stop
   n  add an agent to the Voice Desk list      d  remove one (shows exactly what goes, asks first)
@@ -261,7 +266,10 @@ def rows_of(snap: Optional[D.Snapshot]) -> list[Row]:
     rows = [Row("section:model", SECTIONS[0], True),
             Row("model", "Model"), Row("effort", "Thinking effort"), Row("signin", "Service and sign-in"),
             Row("last", "Who answered last"), Row("drops", "Drops to a backup today"),
-            Row("section:ladder", SECTIONS[1], True), Row("rung:main", D.RUNG_LABEL[D.MAIN_RUNG])]
+            Row("section:ladder", SECTIONS[1], True)]
+    if snap is not None and snap.fallback is not None:  # Linear / Split, from models.toml (modelcfg); o marks out
+        rows.append(Row("fallback", FALLBACK_ROW))
+    rows.append(Row("rung:main", D.RUNG_LABEL[D.MAIN_RUNG]))
     rows += [Row(f"rung:{key}", label) for key, label, _ in D.LADDER]
     if any(lad.extras or lad.extras_off for lad in ladders):
         rows.append(Row("extras", D.RUNG_LABEL[D.EXTRA_RUNG]))
@@ -372,6 +380,75 @@ def piece_cell(name: str, p: S.Piece, *, setting: str = "", fixed: str = "", mor
     return Cell(p.status, p.words, detail, setting=setting, fixed="" if setting else (fixed or FACT))
 
 
+# ---- the fallback type (models.toml through modelcfg; o marks a service out or back) ------------------------------
+FALLBACK_ROW = "Fallback type"
+MARK_KEY = "o mark a service out / back"
+MARK_TITLE = "Mark a service out or back"
+NOT_RESTARTED = ("Nothing is restarted. New chats and job cards use the new models at once, Telegram on its next "
+                 "message; an open terminal chat keeps the old model until a fresh chat is started.")
+SAFE_WRITE = ("Each settings file is backed up first (~/.hermes/profile-backups/<date>-modelcfg/), written in one "
+              "step, read back with Hermes' own parser and put back at once if anything did not land.")
+
+
+def fallback_cell(v: D.AgentView) -> Cell:
+    """Linear or Split, and for a split agent what it runs on under today's marks (blue = moved by a mark, red = it
+    would have no live model or no backup). Enter here is the same as o."""
+    f = getattr(v, "fallback", None)
+    name = v.name
+    if f is None:
+        if v.model_locked:
+            return Cell(D.GREY, "locked", [f"{name}'s model is locked: it is not in models.toml and modelcfg never "
+                                           "writes it."], fixed=f"{name}'s model is locked")
+        return Cell(D.GREY, "not in models.toml", [f"{name} is not in models.toml, so no fallback type is kept for "
+                                                   "it there."], fixed="add it to models.toml to give it a type")
+    runs = [f"Main model now: {f.main}.", f"Backups now: {f.backups}."]
+    if f.helpers:
+        runs.append(f"Helpers now: {f.helpers}.")
+    if f.vision:
+        runs.append(f"Picture reading now: {f.vision}.")
+    if f.mode == "linear":
+        detail = [f"{name}: {f.kind}, the standard ladder in a fixed order. A service marked out changes nothing for "
+                  f"{name}; Hermes itself steps past a rung that fails."] + runs
+        status, words = D.GREEN, f.short
+    else:
+        detail = [f"{name}: {f.kind}. The main model (the Brain) talks; helpers and picture reading (the Hands) run on "
+                  "their own models. A service marked out moves them away from it; the model is never picked per "
+                  "message."]
+        if f.dangers:
+            detail.insert(0, f"Red: {'; '.join(f.dangers)}. modelcfg refuses to write this.")
+            status, words = D.RED, f"{f.short} · unsafe"
+        elif f.hits:
+            detail.insert(0, f"Blue: moved by a mark ({', '.join(f.hits)} marked out).")
+            status, words = D.BLUE, f"{f.short} · rerouted"
+        else:
+            status, words = D.GREEN, f.short
+        detail += runs + list(f.notes)
+    if f.locked:
+        return Cell(D.GREY, f"{f.short} · locked", detail + [f"{name}'s model is locked: modelcfg never writes it."],
+                    fixed=f"{name}'s model is locked")
+    return Cell(status, words, detail, setting="fallback")
+
+
+def marks_item(view: Any) -> Text:
+    """The top strip's word on the marks: what is marked out right now (modelcfg's throttled.json)."""
+    t = Text()
+    if view.error:
+        t.append("● ", style=COLOUR[D.RED])
+        t.append(f"fallback: {view.error}", style=COLOUR[D.RED])
+        if not view.agents:
+            return t
+        t.append("   ")
+    if not view.throttled:
+        t.append("● ", style=COLOUR[D.GREEN])
+        t.append("marked out: nothing (o marks a service out)", style=DIM)
+        return t
+    import modelcfg as MC
+    t.append("● ", style=COLOUR[D.BLUE])
+    t.append("marked out: " + ", ".join(MC.word_words(w) + (f" since {s.replace('T', ' ')[:16]}" if s else "")
+                                        for w, s in sorted(view.throttled.items())), style=COLOUR[D.BLUE])
+    return t
+
+
 # ---- one home session per agent (acd_sessions.py; brief 2026-11-25, card 2): a picture only ------------------------
 HOME_ROW = "Home session"
 HOME_FIXED = "a read-only picture; choosing a home and archiving strays is a later card"
@@ -440,6 +517,8 @@ def agent_cell(row: Row, v: D.AgentView, speed_why: Optional[dict] = None, now: 
     key = row.key
     if key == "home":                           # read from Hermes' own session files, not from the settings file
         return home_cell(v)
+    if key == "fallback":                       # read from models.toml and the marks, not from the settings file
+        return fallback_cell(v)
     if v.error:
         if key == "model":
             return Cell(D.RED, "cannot be read", [v.error, "Nothing else can be shown for this agent until the "
@@ -1216,6 +1295,8 @@ def systems_text(snap: Optional[D.Snapshot], width: int = 10_000, listener: Opti
         t.append("model watcher: ", style=DIM)          # the desk's own watcher (acd_watch.py): models and backups
         t.append(snap.watch_mode, style=COLOUR[D.YELLOW] if snap.watch_paused else DIM)
         items.append(t)
+    if snap.fallback is not None:                       # what is marked out right now (modelcfg's marks file)
+        items.append(marks_item(snap.fallback))
     vc = snap.voice_check
     if vc is not None and vc.ok:                        # a difference or a failed check is a line in the strip above
         t = Text()
@@ -1994,7 +2075,8 @@ _SHARED_KEYS = [Binding("t", "app.voice_test", "voice test", show=False),
                 Binding("u", "app.undo", "undo", show=False), Binding("r", "app.restart_review", "restart", show=False),
                 Binding("p", "app.pause_watcher", "pause the watcher", show=False),
                 Binding("w", "app.wiring", "session wiring", show=False),
-                Binding("m", "app.mic_repair", "restart a window whose microphone is stuck", show=False)]
+                Binding("m", "app.mic_repair", "restart a window whose microphone is stuck", show=False),
+                Binding("o", "app.mark_service", "mark a service out or back", show=False)]
 
 # The letters are shown the way they are typed: plain lower-case keys, no Shift. Shown item by item, so a narrow
 # window breaks the line between two keys and never cuts one off.
@@ -2030,8 +2112,10 @@ def names_base(rows: list, seen: int) -> int:
     return max(LABEL_WIDTH, min(need, seen // 3))
 
 
-def keys_text(width: int, note: str = "", mic: bool = False) -> Text:
+def keys_text(width: int, note: str = "", mic: bool = False, mark: bool = False) -> Text:
     items = [Text(k, style=DIM) for k in TABLE_KEYS]
+    if mark:                                    # the desk reads models.toml: o marks a service out or back
+        items.insert(1 + TABLE_KEYS.index("s standard ladder"), Text(MARK_KEY, style=DIM))
     if mic:                                     # a window's microphone is stuck: the key that repairs it, in red
         items.insert(len(items) - 2, Text(MIC_KEY, style=COLOUR[D.RED]))
     if note:
@@ -2205,7 +2289,8 @@ class TableScreen(Screen):
         self.query_one("#legend", Static).update(legend_text(app.text_width()))
         self.query_one("#keys", Static).update(keys_text(app.text_width(), self.note,
                                                          mic=snap is not None and any(getattr(v, "mic_repair", "")
-                                                                                      for v in snap.agents)))
+                                                                                      for v in snap.agents),
+                                                         mark=snap is not None and snap.fallback is not None))
         if snap is None:
             return
         self.query_one("#warnings", Static).update(warnings_text(snap))
@@ -2458,6 +2543,8 @@ class Desk(App):
         self.desk_paths: Optional[D.Paths] = None                # what the real desk reads (None on a test desk)
         if collector is None:
             paths = D.Paths.default()
+            if self.edit.models is not None:             # the Fallback type row reads the same files o writes
+                paths = dataclasses.replace(paths, fallback=self.fallback_reader())
             self.desk_paths = paths
             reader = D.LogReader(paths.profiles)                 # ONE reader, kept for the life of the desk
             edit_paths = self.edit
@@ -2714,6 +2801,9 @@ class Desk(App):
         return None
 
     def open_cell(self, row: Row, col: Any, cell: Cell, anchor: Optional[tuple[int, int]] = None) -> None:
+        if cell.setting == "fallback":                   # the Fallback type row: the same as o
+            self.action_mark_service()
+            return
         if getattr(col, "preview", False) or (row.group is not None and row.group.preview):
             spec = self.spec_preview(row, col)
             self.push_screen(CellMenu(spec, anchor, dry=not self.is_armed),
@@ -3070,6 +3160,9 @@ class Desk(App):
         confirmation that lists each agent's before and after."""
         screen = self.table_screen()
         if screen is None:
+            return
+        if row.key == "fallback":                        # the Fallback type row's name: the same as o
+            self.action_mark_service()
             return
         if row.key.startswith(GROUP_ROW):                # a Telegram group row's name: the row's own menu
             spec = (self.spec_preview(row, None) if row.group is not None and row.group.preview
@@ -3993,6 +4086,124 @@ class Desk(App):
     def action_wiring(self) -> None:
         """w: the session wiring view (acd_wiring.py): every agent's open sessions, and voice -> window -> session."""
         self.push_screen(WiringPopup())
+
+    # -- o: mark a service out or back (modelcfg; card t_2eb99c5a, Peter 2026-11-27 "split fallback ... green light") --
+    def fallback_reader(self) -> Callable[[], Any]:
+        """() -> modelcfg.DeskView from this desk's own models.toml, talk rules and marks file. Read-only."""
+        import modelcfg
+        edit = self.edit
+        return lambda: modelcfg.desk_view(edit.models, edit.rules, edit.throttle)
+
+    def action_mark_service(self) -> None:
+        """o (or Enter on the Fallback type row): pick a service, see the dry run of marking it out or back, and only
+        on an armed desk write it (modelcfg: the mark, then each profile with backup and read-back)."""
+        edit = self.edit
+        snap = self.snapshot
+        view = snap.fallback if snap is not None else None
+        if snap is None or edit.models is None or edit.throttle is None or view is None:
+            self.push_screen(NoticePopup(MARK_TITLE, Text(
+                "This desk does not read models.toml, so it has no fallback types and nothing to mark out.")))
+            return
+        if view.error and not view.agents:
+            self.push_screen(NoticePopup(MARK_TITLE, Text(f"Not now: {view.error}.", style=COLOUR[D.RED])))
+            return
+        import modelcfg
+        rows: list[tuple[str, str]] = []
+        for word, words in view.services:
+            since = view.throttled.get(word)
+            rows.append((f"back:{word}", f"{words}: marked out since {since.replace('T', ' ')[:16]}  ->  mark it back")
+                        if since is not None else (f"out:{word}", f"{words}: in use  ->  mark it out"))
+        for word, since in sorted(view.throttled.items()):
+            if word not in dict(view.services):         # a family or one family on one service, marked from the CLI
+                rows.append((f"back:{word}", f"{modelcfg.word_words(word)}: marked out  ->  mark it back"))
+        split = [v.name for v in snap.agents if getattr(v, "fallback", None) and v.fallback.mode == "split"]
+        note = ((f"Only {', '.join(split)} (Split fallback) move" + ("s" if len(split) == 1 else "") +
+                 "; Linear agents keep their fixed order. ") if split else "No agent has a Split fallback. ") + \
+            "Enter shows the dry run first."
+
+        def picked(token: Optional[str]) -> None:
+            if token:
+                verb, word = token.split(":", 1)
+                self.preview_mark_in_background(word, verb == "out")
+        self.push_screen(PickPopup(MARK_TITLE, rows, note), picked)
+
+    @work(thread=True, exclusive=True, group="acd-mark-plan")
+    def preview_mark_in_background(self, word: str, out: bool) -> None:
+        """The dry run: reads models.toml, the marks and every profile; writes nothing, armed or not."""
+        import modelcfg
+        edit = self.edit
+        try:
+            mp = modelcfg.preview_mark(word, out, models=edit.models, profiles=edit.profiles, rules_path=edit.rules,
+                                       throttle_file=edit.throttle)
+        except Exception as e:                           # noqa: BLE001  a failed plan must never take the desk down
+            self.call_from_thread(self.push_screen, NoticePopup(MARK_TITLE, Text(
+                f"The dry run could not be made ({type(e).__name__}: {str(e)[:200]}). Nothing was written.",
+                style=COLOUR[D.RED])))
+            return
+        self.call_from_thread(self.ask_mark, mp)
+
+    def ask_mark(self, mp: Any) -> None:
+        dry = not self.is_armed
+        title = f"Mark {mp.words} {mp.verb}?" + (" (dry run)" if dry else "")
+        body: list[Text] = []
+        if mp.nothing:
+            body.append(Text(f"Nothing to do: {mp.words} is " + ("already marked out" if mp.out else "not marked out")
+                             + " and every settings file already matches models.toml."))
+            self.push_screen(NoticePopup(f"Mark {mp.words} {mp.verb}", join(body)))
+            return
+        body.append(self.dry_line())                     # first, so it shows without scrolling
+        body += [Text(""), Text("What moves:", style="bold")]
+        body += [Text("  " + ln) for ln in mp.lines] or [Text("  nothing moves for any agent", style=DIM)]
+        if mp.dangers:
+            body += [Text(""), Text("REFUSED: the desk will not write this.", style=f"bold {COLOUR[D.RED]}")]
+            body += [Text("  " + d, style=COLOUR[D.RED]) for d in mp.dangers]
+        body += [Text(""), Text(NOT_RESTARTED, style=DIM)]
+        if mp.already:
+            body += [Text(""), Text("Already different from models.toml before this mark (writing puts these back to "
+                                    "models.toml too):", style=COLOUR[D.YELLOW])]
+            body += [Text("  " + d, style=COLOUR[D.YELLOW]) for d in mp.already]
+        if mp.problems:
+            body += [Text(""), Text("Cannot be written (left as they are):", style=COLOUR[D.RED])]
+            body += [Text("  " + p, style=COLOUR[D.RED]) for p in mp.problems]
+        diff = mp.diff()
+        body += [Text(""), Text(f"The exact line changes ({len(mp.changes)} settings file"
+                                f"{'s' if len(mp.changes) != 1 else ''}):", style="bold")]
+        for ln in diff[:40]:
+            s = ln.lstrip()
+            body.append(Text("  " + ln, style=COLOUR[D.RED] if s.startswith("- ") else
+                             COLOUR[D.GREEN] if s.startswith("+ ") else DIM))
+        if len(diff) > 40:
+            body.append(Text(f"  ... and {len(diff) - 40} more lines", style=DIM))
+        if not diff:
+            body.append(Text("  none: only the mark itself is recorded", style=DIM))
+        body += [Text(""), Text(SAFE_WRITE, style=DIM)]
+        if mp.dangers or dry:
+            self.push_screen(NoticePopup(title, join(body)))   # a dry run or a refusal: shown, nothing to say yes to
+            return
+        files = len(mp.changes)
+        ask = f"yes, mark {mp.words} {mp.verb} and write {files} settings file{'s' if files != 1 else ''}" if files \
+            else f"yes, mark {mp.words} {mp.verb}"
+        self.push_screen(NoticePopup(title, join(body), ask=ask),
+                         lambda yes: self.run_jobs([lambda: self.apply_mark(mp)]) if yes else None)
+
+    def apply_mark(self, mp: Any) -> list[E.Result]:
+        """Y on an armed desk: modelcfg records the mark and writes the profiles (backup, read-back, put back). The
+        desk's watcher is then told the new models and backups are the desk's own (accept lines in its history)."""
+        import modelcfg
+        edit = self.edit
+        if not E.armed(edit):                            # armed when asked, but not now: still nothing written
+            return [E.Result(True, f"DRY RUN, nothing written ({E.why_not_armed(edit)}).", dry=True)]
+        now = dt.datetime.now()
+        r = modelcfg.apply_mark(mp, models=edit.models, profiles=edit.profiles, rules_path=edit.rules,
+                                throttle_file=edit.throttle,
+                                backup_dir=edit.config_backups / f"{now:%Y-%m-%d}-modelcfg",
+                                loader=self.loader or E.default_loader())
+        for entry in modelcfg.watcher_entries(mp, r.written, E.WHO, now):
+            E._append_history(edit, entry)
+        said = " ".join(s for s in r.said if s != modelcfg.NEEDS)
+        out = [E.Result(r.ok, said, lines=[f"wrote {d}" for d in r.done], needs=NOT_RESTARTED if r.done else "")]
+        out += [E.Result(False, e) for e in r.errors]
+        return out
 
     # -- m: restart a window whose microphone is stuck (acd_micfix.py; brief 2026-11-25) -----------------------------
     def hands(self) -> Any:
