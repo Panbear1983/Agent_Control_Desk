@@ -13,6 +13,10 @@ the microphone open and only reacts to a sentence that starts with a name:
                                    the window then shows "Stop phrase detected" ("hello Jarvis").
     "hey Claude, what time is it" -> one turn here, spoken back (no window to hand to)
     "mute" / "unmute"           -> ignores everything except "unmute" (or M in the dashboard)
+    "hello team room, <prompt>" -> the prompt goes into the one live Team room as Peter's line, and each
+                                   agent's reply is read aloud in that agent's own voice, one after another
+                                   in the room's order (Peter 2026-11-29). One shot: then asleep again.
+                                   "team room continue" / "team room stop" = /continue and /stop there.
 
 VOICE_DESK_PANES=0 brings back the old one-shot Hermes turns. Everything is transcribed locally
 by whisper-server; only a sentence that starts with a name ever leaves the Mac.
@@ -51,7 +55,7 @@ import speechq
 import stt
 import tts
 import voices
-from brain import Brain, addressed
+from brain import ROOM_DISPLAY, ROOM_TARGET, Brain, RoomBrain, addressed, room_call
 
 # VOICE_DESK_LISTENER_DEBUG=1 also logs what it heard and ignored. Off by default: the mic is
 # always open, and room talk that was not meant for it should not end up in a file.
@@ -122,13 +126,37 @@ class _Held:
         self.verdict: Optional[str] = None
 
 
+# A Team room reply that starts with its writer's own name tag ("[Kylie] ...", "**[Esther]** ..."): the tag is not
+# read aloud, the voice already says who it is. Only that one tag at the very start; the room's text is unchanged.
+_NAME_TAG = re.compile(r"^\s*(?:\*\*)?\[[A-Za-z][\w .'-]{0,30}\](?:\*\*)?[\s:,-]*")
+_AT_HANDLE = re.compile(r"(?<![\w.])[@＠]([A-Za-z][\w-]*)")   # "@wanna-buffet" is read as "wanna buffet"; mail addresses stay
+
+
+def room_speech(text: str) -> str:
+    """What is read aloud of one Team room reply: its words, without its own leading name tag or the @ signs."""
+    text = _NAME_TAG.sub("", str(text or ""), count=1)
+    return tts.speakable(_AT_HANDLE.sub(lambda m: m.group(1).replace("-", " ").replace("_", " "), text))
+
+
+class _RoomJob:
+    """One Team room turn whose replies are being read aloud (a prompt, or a spoken Continue)."""
+    __slots__ = ("kind", "stopped", "thread", "replies", "outcome")
+
+    def __init__(self, kind: str) -> None:
+        self.kind = kind                         # "say" | "continue"
+        self.stopped = threading.Event()         # "team room stop": nothing more of it is read aloud
+        self.thread: Optional[threading.Thread] = None
+        self.replies = 0
+        self.outcome = ""
+
+
 class Listener:
     def __init__(self, mic=None, whisper=None, brain: Optional[Brain] = None, player=None,
                  synth: Callable[..., Optional[Path]] = tts.synthesize,
                  foreign=None, status: Optional[service.Status] = None,
                  clock: Callable[[], float] = time.monotonic,
                  chime: Callable[[str], None] = tts.chime,
-                 pane_api=None) -> None:
+                 pane_api=None, room: Optional[RoomBrain] = None) -> None:
         self.clock = clock
         self.chime = chime              # turn-taking tones (tests pass a recorder)
         self.panes = pane_api or panes  # the switchboard: find a herdr window, press Ctrl+B in it
@@ -166,6 +194,12 @@ class Listener:
         self._hand_state = ""                 # the handed window's last status-bar state (for the pause gate)
         self._hearing = False                 # the mic hears Peter right now (the pause gate closes)
         self._station_obj = None              # speechq.Station, made on first use
+        # The Team room by voice (Peter 2026-11-29): its own door (the Team Room's `team-room peter`), the one turn
+        # whose replies are being read aloud right now (None: none), and how long a bare "hello team room" waits
+        # for its one prompt.
+        self.room = room or RoomBrain()
+        self._room_job: Optional[_RoomJob] = None
+        self._room_armed_until = 0.0
 
     # -- the echo guard -------------------------------------------------------------------------
     def deaf(self) -> bool:
@@ -238,7 +272,9 @@ class Listener:
             return "handed"
         if service.is_muted():
             return "muted"
-        return "listening" if self.awake() else "asleep"
+        if self._room_job is not None:            # the Team room is answering; the mic still hears "team room stop"
+            return "thinking"
+        return "listening" if (self.awake() or self._room_armed()) else "asleep"
 
     def settle(self) -> None:
         self.status.set_state(self._rest_state())
@@ -247,15 +283,17 @@ class Listener:
         self.status.update(target=target, name=self.brain.name(target))
 
     # -- speaking ---------------------------------------------------------------------------------
-    def speak(self, text: str, after: str = "", only_if: Callable[[], bool] = lambda: True) -> None:
+    def speak(self, text: str, after: str = "", only_if: Callable[[], bool] = lambda: True,
+              target: Optional[str] = None) -> None:
         """Say text with the mic deaf, then keep it deaf for ECHO_TAIL_SEC. One voice at a time:
-        a second caller waits; `only_if` is checked again once it is its turn."""
+        a second caller waits; `only_if` is checked again once it is its turn. `target` speaks as that agent
+        (a Team room reply) instead of whoever is on the line."""
         if not text:
             return
         # Speak as whoever is on the line, with that agent's own voice from agents.toml (voices.py) and nothing
         # else: no voice, or a failed voice, is a silent line (Peter 2026-11-11). Test stubs take one argument.
         try:
-            voice = voices.voice_for(self.brain.target())
+            voice = voices.voice_for(target or self.brain.target())
             path = self.synth(text, voice)
         except TypeError:
             voice = None
@@ -337,6 +375,10 @@ class Listener:
             log("muted by voice")
             return "muted"
 
+        room = self._room_heard(text)            # "hello team room ..." / "team room continue|stop"
+        if room is not None:
+            return room
+
         if hit:
             target, rest = hit
             if S.PANE_MODE and target.startswith("hermes:"):
@@ -387,6 +429,168 @@ class Listener:
                 text = text[: -len(w) - 1].rstrip()
         self.turn(text, target)
         return "turn"
+
+    # -- the Team room by voice (Peter 2026-11-29, card t_afc3bc04) --------------------------------------
+    # "hello team room, <prompt>": the prompt goes into the one live Team room as Peter's line, through the Team
+    # Room's own command. Each agent's reply is read aloud in that agent's own voice (agents.toml), one at a time in
+    # the order the room logged them, on a worker thread, so the mic keeps listening for "team room stop" between
+    # replies. One shot: no open line afterwards, the next room prompt needs "hello team room" again. Nothing is read
+    # back before posting, and nothing is summarised: each reply is said as the agent wrote it.
+    def _room_armed(self) -> bool:
+        return self.clock() < self._room_armed_until
+
+    def _room_heard(self, text: str) -> Optional[str]:
+        """The room's part of handle(): what it did, or None when the sentence is not for the room."""
+        call = room_call(text)
+        if call is None and self._room_armed():
+            self._room_armed_until = 0.0              # the ONE prompt after a bare "hello team room"
+            if addressed(text, hailed=True) is not None:
+                return None                           # "hello Jarvis" instead: he changed his mind, the usual way
+            return self.room_say(text)
+        if call is None:
+            if self._room_job is not None and addressed(text, hailed=True) is not None:
+                # another agent's mic would hear the room's voices: the room has the speakers until it is done
+                self.speak("The team room is still talking. Say team room stop first.")
+                return "room-busy"
+            return None
+        kind, rest = call
+        if kind == "stop":
+            return self.room_stop()
+        if kind == "continue":
+            return self.room_continue()
+        if self._room_job is not None:
+            self.speak("The team room is still answering. Say team room stop first.")
+            return "room-busy"
+        if kind == "wake":
+            self.follow_until, self._in_conversation = 0.0, False
+            self._room_armed_until = self.clock() + S.ROOM_PROMPT_SEC
+            self.status.update(target=ROOM_TARGET, name=ROOM_DISPLAY, heard="", reply="", note="")
+            log("team room: listening for the one prompt")
+            self._chime(S.SOUND_YOUR_TURN)
+            self.settle()
+            return "room-awake"
+        return self.room_say(rest)
+
+    def room_say(self, prompt: str) -> str:
+        """Post the prompt as Peter's line (no read-back), then read the replies aloud as they land."""
+        prompt = (prompt or "").strip()
+        self._room_armed_until = 0.0
+        self.follow_until, self._in_conversation = 0.0, False
+        if self._room_job is not None:
+            self.speak("The team room is still answering. Say team room stop first.")
+            return "room-busy"
+        if not re.sub(r"[\W_]", "", prompt):
+            self.settle()
+            return "ignored"
+        self.status.update(target=ROOM_TARGET, name=ROOM_DISPLAY, heard=prompt, reply="", note="sent to the Team room",
+                           turns=self.status.data.get("turns", 0) + 1)
+        log(f"team room <- Peter: {prompt[:80]!r}")
+        self._chime(S.SOUND_GOT_IT)                   # "got your words" (the same cue as tts.tick() in every turn)
+        self._start_room_job("say", prompt)
+        return "room"
+
+    def room_continue(self) -> str:
+        """"team room continue" = /continue in the room. A voice-started turn's new replies are read aloud too."""
+        self._room_armed_until = 0.0
+        self.follow_until, self._in_conversation = 0.0, False
+        if self._room_job is not None:
+            self.speak("The team room is still answering. Say team room stop first.")
+            return "room-busy"
+        log("team room: continue (by voice)")
+        self.status.update(target=ROOM_TARGET, name=ROOM_DISPLAY, heard="continue", reply="", note="")
+        self._start_room_job("continue", "")
+        return "room-continue"
+
+    def room_stop(self) -> str:
+        """"team room stop" = /stop in the room; whatever of the room was still to be read aloud is dropped."""
+        self._room_armed_until = 0.0
+        self.follow_until, self._in_conversation = 0.0, False
+        job = self._room_job
+        if job is not None:
+            job.stopped.set()
+        self.player.stop()
+        log("team room: stop (by voice)")
+        lines = self.room.stop()
+        err = next((x for x in lines if x.get("type") == "error"), None)
+        if err:
+            log(f"team room: stop not sent: {str(err.get('why'))[:160]}")
+            self.status.update(note=f"team room: {str(err.get('why'))[:120]}")
+            self.speak("I could not reach the team room to stop it.")
+        else:
+            self.speak("Stopped.")
+        self.settle()
+        return "room-stopped"
+
+    def _start_room_job(self, kind: str, text: str) -> None:
+        job = _RoomJob(kind)
+        self._room_job = job
+        job.thread = threading.Thread(target=self._room_run, args=(job, text), daemon=True, name="team-room")
+        job.thread.start()
+        self.settle()
+
+    def _room_run(self, job: "_RoomJob", text: str) -> None:
+        """The worker: follow the Team Room's lines and read each reply aloud, in order, one at a time."""
+        def live() -> bool:
+            return not job.stopped.is_set() and not self._quit.is_set()
+        try:
+            lines = self.room.say(text) if job.kind == "say" else self.room.press_continue()
+            for line in lines:
+                if not live():
+                    break
+                kind = line.get("type")
+                if kind == "posted":
+                    log(f"team room: posted as Peter (seq {line.get('seq')})")
+                elif kind == "reply":
+                    who, name = f"hermes:{line.get('profile')}", str(line.get("name") or "?")
+                    words = room_speech(str(line.get("text") or ""))
+                    job.replies += 1
+                    log(f"team room: reply {job.replies} from {name} (seq {line.get('seq')})")
+                    self.status.update(reply=f"{name}: {str(line.get('text') or '')[:400]}")
+                    if words:
+                        self.speak(words, target=who, only_if=live)
+                        self.settle()                 # back to "thinking" while the room may say more
+                elif kind == "failed":
+                    log(f"team room: {line.get('name')} hit an error (seq {line.get('seq')}): "
+                        f"{str(line.get('why'))[:120]}")
+                elif kind == "error":
+                    log(f"team room: NOT done: {str(line.get('why'))[:200]}")
+                    self.status.update(note=f"team room: {str(line.get('why'))[:120]}")
+                    self.speak("That did not reach the team room." if job.kind == "say"
+                               else "The team room did not continue.", only_if=live)
+                elif kind == "end":
+                    job.outcome = str(line.get("outcome") or "")
+                    log(f"team room: {job.outcome} after {job.replies} spoken repl{'y' if job.replies == 1 else 'ies'}")
+                    said = self._room_end_line(line)
+                    if said:
+                        self.speak(said, only_if=live)
+        except Exception as exc:                      # one bad room turn never stops the listener
+            log(f"team room: failed: {exc}")
+        finally:
+            if self._room_job is job:
+                self._room_job = None
+            try:
+                self._on_the_line(self.brain.target())
+            except Exception:
+                pass
+            if not job.stopped.is_set() and not self._quit.is_set():
+                self._chime(S.SOUND_ASLEEP)           # over: the next room prompt needs "hello team room" again
+            self.settle()
+
+    @staticmethod
+    def _room_end_line(line: dict) -> str:
+        """What Peter hears when a room turn ends without its replies saying so themselves."""
+        outcome = line.get("outcome")
+        if outcome == "paused":
+            n = line.get("messages")
+            return (f"The room paused after {n} messages. " if n else "The room paused. ") + \
+                "Say team room continue to go on."
+        if outcome == "nothing_paused":
+            return "Nothing is paused in the team room."
+        if outcome == "continued":
+            return "Continued."
+        if outcome == "timeout":
+            return "The room is still talking. The rest is in the room."
+        return ""
 
     _FILLER = re.compile(r"\b(i have|ive got|i've got|i got|i have got|thanks|thank you|okay|ok|so|well|alright|"
                          r"all right|thats it|that's it|thats all|that's all|for now|and|then|good|great|perfect|cool)\b")
@@ -739,6 +943,10 @@ class Listener:
             self.brain.cancel()
         except Exception:
             pass
+        try:
+            self.room.cancel()                  # stop following the room (the room itself carries on)
+        except Exception:
+            pass
 
     def run(self) -> None:
         threading.Thread(target=self._ticker, daemon=True, name="ticker").start()
@@ -834,6 +1042,8 @@ class Listener:
             # line would have closed (2026-10-25: a long question was cut off and the line hung up).
             if self.awake():
                 self.follow_until = max(self.follow_until, self.clock() + S.MAX_UTTERANCE_SEC + 5)
+            if self._room_armed():                 # the one room prompt has started: it may run to its end
+                self._room_armed_until = max(self._room_armed_until, self.clock() + S.MAX_UTTERANCE_SEC + 5)
             self.status.set_state("hearing")
         else:
             self.settle()

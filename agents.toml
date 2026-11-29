@@ -24,7 +24,7 @@
 greetings = ["hello", "hallo", "hullo", "helo", "hey", "hi"]     # Peter 2026-11-17: hey and hi added again ("sure sure"); ok and yo stay out
 # The words whisper is told to expect. Without it the small model hears "Javas", "Piley" and
 # "Juanaba Faye" (measured 2026-10-21); with it all four names land. Mandarin stays Mandarin.
-whisper_prompt = "Jarvis, Kylie, Esther, Wanna Buffet, Claude, Gemini, Codex. Mute, unmute."
+whisper_prompt = "Jarvis, Kylie, Esther, Wanna Buffet, Claude, Gemini, Codex. Mute, unmute. Team room."   # "Team room." 2026-11-29 (t_afc3bc04): last, its own sentence (the echo check counts only the names)
 # There is no shared Voice Desk voice (Peter 2026-11-11): every agent speaks with its OWN voice below, one per
 # language, and nothing else. If that voice fails the line stays silent; an agent with no voice is silent.
 
@@ -51,6 +51,22 @@ lead_ins = ["", "oh", "okay", "ok", "thanks", "thank you"]
 phrases = ["that's all", "that's all the questions i have", "that's all the question i have",
            "no further questions", "no further question"]
 spellings = { "that's" = ["that's", "that is", "that’s"] }   # the last one has a phone's curly apostrophe
+
+[team_room]
+# The Team room by voice (Peter 2026-11-29, card t_afc3bc04). NOT an agent: it has no voice of its own, never
+# becomes the line you are on, and is no phone Shortcut. "hello team room, <prompt>" (or "hello team room", then the
+# prompt within prompt_sec) posts that ONE prompt into the one live Team room as Peter's line; each agent's reply is
+# read aloud here in that agent's own voice (its block below), one after another in the room's order. Then the
+# listener is asleep again: the next room prompt needs "hello team room" again.
+# "team room continue" = /continue in the room, "team room stop" = /stop ("hello" in front is fine too).
+greetings = ["hello", "hallo", "hullo", "helo"]   # only "hello" (and how whisper writes it), as Peter asked
+# spellings whisper may write for "team room" (Tim, teen, tea: likely mishearings, not yet measured on this Mac);
+# matched only at the very start of a sentence (after "hello" when there is one)
+names = ["team room", "team rooms", "teamroom", "tim room", "teen room", "teem room", "tea room"]
+continue_words = ["continue", "continue please", "please continue"]
+stop_words = ["stop", "stop please", "please stop", "stock"]   # "stock": how whisper wrote a British "stop" (macOS voice Daniel, 2026-11-29)
+prompt_sec = 10              # after a bare "hello team room": how long the one prompt may take to start
+wait_sec = 900               # how long the replies of one prompt are followed (the room pauses itself at 10)
 
 # ---- the agents --------------------------------------------------------------------------------
 # names:     every spelling whisper has been heard to produce for the agent's name

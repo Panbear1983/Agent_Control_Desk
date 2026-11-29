@@ -104,6 +104,33 @@ def whisper_prompt(cfg: dict) -> str:
     return cfg["shared"]["whisper_prompt"]
 
 
+# The Team room by voice (Peter 2026-11-29, card t_afc3bc04): "hello team room" + one prompt goes into the one live
+# Team room as Peter's line. Not an agent: no voice of its own, never a sticky line, never a phone lane.
+TEAM_ROOM_DEFAULTS: dict[str, Any] = {
+    "greetings": ("hello", "hallo", "hullo", "helo"),
+    "names": ("team room",),
+    "continue_words": ("continue",),
+    "stop_words": ("stop",),
+    "prompt_sec": 10.0,
+    "wait_sec": 900.0,
+}
+
+
+def team_room(cfg: dict) -> dict[str, Any]:
+    """agents.toml [team_room], every key filled in from TEAM_ROOM_DEFAULTS (no block = the defaults)."""
+    raw = cfg.get("team_room") if isinstance(cfg.get("team_room"), dict) else {}
+    out: dict[str, Any] = {}
+    for key, default in TEAM_ROOM_DEFAULTS.items():
+        value = raw.get(key, default)
+        if isinstance(default, tuple):
+            value = tuple(str(v) for v in value) if isinstance(value, (list, tuple)) and value else default
+        else:
+            value = float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0 \
+                else default
+        out[key] = value
+    return out
+
+
 def shared(cfg: dict) -> dict[str, Any]:
     return cfg.get("shared", {})
 

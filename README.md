@@ -382,6 +382,30 @@ Every place's file is listed in [`docs/where-every-voice-setting-lives.md`](docs
 **Keys** (you never *need* them): <kbd>Space</kbd> talk in tap mode or interrupt ·
 <kbd>M</kbd> mode · <kbd>S</kbd> sleep/wake · <kbd>N</kbd> new conversation · <kbd>Q</kbd> quit.
 
+### Talk to the Team room: "hello team room" (2026-11-29, card t_afc3bc04)
+
+"**Hello team room**, what do you all think about Sunday?" posts that one prompt into the one live Team room as
+**your** line (not Jarvis's). Every agent's reply still shows as text in the room (and in its Telegram group), and
+the listener reads each reply aloud in that agent's own voice from `agents.toml`, one after another in the order
+the room logged them, never two at once. An agent with no voice (Builder) is shown, not spoken. Then it is over (the
+falling pair): no open line, so the next room prompt needs "hello team room" again. "Hello team room" on its own
+gets a beep and takes the next sentence (within `prompt_sec`) as the one prompt. Nothing is read back before
+posting and nothing is summarised. A line that names an agent ("hello team room, Kylie, ...") goes to that agent,
+as typed lines do; one that names nobody goes to everyone.
+
+- "**team room continue**" = `/continue` in the room (the room's 10-message pause and its Continue limit stay the
+  room's own); a voice-started turn's new replies are read aloud too. "**team room stop**" = `/stop`; whatever was
+  still to be read aloud is dropped. "hello" in front of either is fine.
+- Only turns you started by voice are read aloud. Lines typed in the room app or in Telegram stay silent here, and
+  a voice-started turn's replies get no Telegram voice notes (the Team Room's mirror leaves them text only).
+- While the room is talking, another name ("hello Jarvis") gets "The team room is still talking. Say team room
+  stop first." (that agent's window would otherwise record the room's voices).
+- Names, spellings ("tim room", "teen room" ...), the control words and the waits are in `agents.toml`
+  `[team_room]`; "Team room." is in `whisper_prompt`. The listener reads them at start: restart it after a change.
+- How: `brain.room_call()` reads the sentence, `brain.RoomBrain` runs the Team Room's own
+  `team-room peter say|continue|stop --json` through `acd_room.peter_lines()` (the one module that starts a program),
+  and `listener.py` speaks each reply on a worker thread. Tests: `.venv/bin/python -m unittest tests.test_room_voice`.
+
 ### The watcher (step 4)
 
 The panel is final. `watcher.py` is one cheap check, run by a launchd job every 5 minutes (no process stays alive in

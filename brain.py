@@ -499,6 +499,94 @@ def switch_request(text: str) -> Optional[str]:
     return wanted
 
 
+# =============================================================================================
+# The Team room by voice (Peter 2026-11-29, card t_afc3bc04). "hello team room, <prompt>" posts the prompt into the
+# one live Team room as PETER's line; every agent's reply is read aloud in that agent's own voice. The room is a
+# target of its own ("room") but NOT a line you stay on: never sticky (Brain.targets() leaves it out), never a phone
+# lane, never a name in name_aliases(), so nothing that worked before matches it.
+ROOM_TARGET = "room"
+ROOM_DISPLAY = "Team room"
+
+
+def _room_words(words) -> set[str]:
+    return {_plain(w) for w in words if _plain(w)}
+
+
+def room_call(text: str) -> Optional[tuple[str, str]]:
+    """What a sentence asks of the Team room, or None when it is not for the room:
+        "hello team room, what do you all think" -> ("say", "what do you all think")
+        "hello team room"                        -> ("wake", "")      (the one prompt comes next)
+        "team room continue" / "hello team room, continue please" -> ("continue", "")   (= /continue)
+        "team room stop" / "hello team room stop"                 -> ("stop", "")       (= /stop)
+    The room's name must START the sentence (after "hello", when there is one). "hello team, ..." is not the room,
+    and a prompt always needs the "hello" in front: a bare "team room, what ..." is ignored."""
+    raw = (text or "").strip()
+    plain, idx = _plain_map(raw)
+    if not plain:
+        return None
+    greet = "(?:" + "|".join(re.escape(_plain(g)) for g in S.ROOM_GREETINGS if _plain(g)) + ")"
+    hail = rf"(?:(?:oh|um|so|uh|okay|ok)\s+)*{greet}\s+"
+    for alias in sorted(_room_words(S.ROOM_NAMES), key=len, reverse=True):
+        m = re.match(rf"^(?P<hail>{hail})?(?:the\s+)?{re.escape(alias)}(?=\s|$)", plain)
+        if not m:
+            continue
+        rest = raw[idx[m.end() - 1] + 1:].strip().lstrip(",.!?;:，。！？、 ").strip()
+        said = _plain(rest)
+        if said in _room_words(S.ROOM_CONTINUE_WORDS):
+            return "continue", ""
+        if said in _room_words(S.ROOM_STOP_WORDS):
+            return "stop", ""
+        if not m.group("hail"):
+            return None
+        return ("say", rest) if said else ("wake", "")
+    return None
+
+
+class RoomBrain:
+    """The desk's door into the one live Team room: the Team Room's own `team-room peter ...` (acd_room.py, the one
+    module that starts it). say() posts Peter's words as HIS line and yields the agents' replies as they land."""
+
+    name = ROOM_DISPLAY
+    target = ROOM_TARGET
+
+    def __init__(self, command: Optional[Path] = None, lines=None) -> None:
+        import acd_room
+        self.command = command or S.ROOM_CMD
+        self._lines = lines or acd_room.peter_lines
+        self._proc = None
+        self._lock = threading.Lock()
+
+    def _run(self, verb: str, text: str = "", wait: Optional[float] = None):
+        wait = S.ROOM_WAIT_SEC if wait is None else wait
+
+        def started(proc) -> None:
+            with self._lock:
+                self._proc = proc
+        try:
+            yield from self._lines(self.command, verb, text, wait, on_start=started)
+        finally:
+            with self._lock:
+                self._proc = None
+
+    def say(self, text: str, wait: Optional[float] = None):
+        """Post `text` as Peter; yield {"type": "posted" | "reply" | "failed" | "end" | "error", ...} lines."""
+        return self._run("say", text, wait)
+
+    def press_continue(self, wait: Optional[float] = None):
+        return self._run("continue", "", wait)
+
+    def stop(self) -> list[dict]:
+        """/stop in the room (and the end of any say/continue still being followed)."""
+        self.cancel()
+        return list(self._lines(self.command, "stop", "", 30))
+
+    def cancel(self) -> None:
+        with self._lock:
+            p = self._proc
+        if p is not None and p.poll() is None:
+            p.terminate()
+
+
 class Brain:
     """Front door: picks the thread ("claude" or "hermes:<profile>"), handles "talk to X"."""
 

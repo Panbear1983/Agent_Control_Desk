@@ -148,6 +148,17 @@ HERMES_TURN_TIMEOUT_SEC = 600
 # (29 s on a trading question) is thinking time.
 HERMES_VOICE_REASONING = os.environ.get("VOICE_DESK_HERMES_REASONING", "low")
 HERMES_SESSION_DIR = STATE_DIR / "hermes_sessions"      # one session id per profile
+# ---- the Team room by voice (Peter 2026-11-29, card t_afc3bc04; agents.toml [team_room]) ----------------------
+# "hello team room, <prompt>" posts the prompt into the one live Team room as Peter's line, through the Team Room's
+# own command (`team-room peter say`, acd_room.py), and the agents' replies are read aloud in their own voices.
+_ROOM = _agents.team_room(AGENTS)
+ROOM_GREETINGS = _ROOM["greetings"]
+ROOM_NAMES = _ROOM["names"]
+ROOM_CONTINUE_WORDS = _ROOM["continue_words"]
+ROOM_STOP_WORDS = _ROOM["stop_words"]
+ROOM_PROMPT_SEC = _ROOM["prompt_sec"]
+ROOM_WAIT_SEC = _ROOM["wait_sec"]
+ROOM_CMD = Path(os.environ.get("VOICE_DESK_TEAM_ROOM_CMD", HOME / ".local/bin/team-room"))
 # ---- the switchboard (panes.py) ---------------------------------------------------------------
 # Peter 2026-10-21: "hey Kylie" should press Ctrl+B in Kylie's open herdr window, not start a
 # separate voice thread. On: a Hermes name hands the conversation to that window, and the listener
