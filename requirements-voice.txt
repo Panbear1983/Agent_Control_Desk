@@ -1,0 +1,9 @@
+# The desk's own voice Python (portability brief 2026-11-25, JOB 1 step 3): Esther's and Simba's voices run on this
+# instead of the tax project's Python. Made by scripts/voices/make_env.sh into ~/.voice_desk/voice-env (never committed).
+# Pinned to what the tax project's environment ran on 2026-12-04, so the voices sound exactly as before.
+# Python 3.11 (the same as the tax project's and Claude's Kokoro environment).
+kokoro-onnx==0.6.1
+onnxruntime==1.30.0
+numpy==2.4.6
+phonemizer==3.4.0
+espeakng-loader==0.2.4

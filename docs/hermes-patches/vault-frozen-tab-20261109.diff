@@ -1,0 +1,258 @@
+diff --git a/tools/browser_supervisor.py b/tools/browser_supervisor.py
+index b5dbfb17d82..6959cad3b00 100644
+--- a/tools/browser_supervisor.py
++++ b/tools/browser_supervisor.py
+@@ -40,6 +40,23 @@ logger = logging.getLogger(__name__)
+ # supervisor thread and warnings forever for the latter.
+ MAX_POST_ATTACH_RECONNECT_FAILURES = 5
+ 
++# A background tab the browser froze (Chrome/Comet tab freezing, Memory Saver) accepts
++# Target.attachToTarget but never answers Page.enable. On a user's own long-lived browser
++# (``browser.cdp_url`` / ``/browser connect``) such a tab is often first in the target list,
++# and waiting the full call timeout on it stalled every attach: the supervisor never started,
++# so ``browser_vault`` had no page to inspect. Each candidate gets this long to answer; a
++# silent one is detached and the next tab tried.
++PAGE_ANSWER_TIMEOUT_S = 3.0
++# Whole initial-attach budget: ``start()`` waits 15 s by default, connect included.
++INITIAL_ATTACH_BUDGET_S = 12.0
++
++
++def _page_targets_live_first(targets: List[dict[str, Any]]) -> List[dict[str, Any]]:
++    """Page targets, those another client already drives (``attached``: the tab the browser
++    harness works in, so certainly awake) first; otherwise the browser's order is kept."""
++    pages = [t for t in targets if t.get("type") == "page"]
++    return sorted(pages, key=lambda t: not t.get("attached"))
++
+ 
+ def _redact_cdp_error_text(exc: object) -> str:
+     """Redact CDP endpoint credentials from an exception's (or URL's) string form.
+@@ -276,28 +293,27 @@ class CDPSupervisor(DialogSupervisionMixin, FrameTrackingMixin):
+         if loop is None or not loop.is_running():
+             return _fail("supervisor loop is not running")
+ 
+-        async def _attach(target_id: str) -> str:
+-            attach = await self._cdp("Target.attachToTarget", {"targetId": target_id, "flatten": True}, timeout=timeout)
+-            sid = attach["result"]["sessionId"]
+-            await self._enable_page_domains(sid, timeout=timeout)
+-            await self._install_dialog_bridge(sid)
+-            return sid
+-
+         async def _focus() -> dict[str, Any]:
+             from agent.vault_store import normalize_origin
+             targets = (await self._cdp("Target.getTargets", timeout=timeout)).get("result", {}).get("targetInfos", [])
+             candidates = []
+-            for t in targets:
++            for t in _page_targets_live_first(targets):
+                 url = str(t.get("url") or "")
+                 try:
+                     # origin="" = any http(s) page (used to FIND the login tab before its origin is known)
+-                    if t.get("type") == "page" and url.startswith(("http://", "https://")) \
+-                            and (not origin or normalize_origin(url) == origin):
++                    if url.startswith(("http://", "https://")) and (not origin or normalize_origin(url) == origin):
+                         candidates.append((t["targetId"], url))
+                 except Exception:
+                     continue
++            deadline = time.monotonic() + timeout
+             for target_id, url in candidates:
+-                sid = await _attach(target_id)
++                remaining = deadline - time.monotonic()
++                if remaining <= 0:
++                    break
++                # A frozen background tab never answers: skip it instead of failing the whole search.
++                sid = await self._attach_live_page(target_id, timeout=min(remaining, PAGE_ANSWER_TIMEOUT_S))
++                if sid is None:
++                    continue
+                 if accept:
+                     probe = await self._cdp("Runtime.evaluate", {"expression": accept, "returnByValue": True},
+                                             session_id=sid, timeout=timeout)
+@@ -438,15 +454,44 @@ class CDPSupervisor(DialogSupervisionMixin, FrameTrackingMixin):
+             backoff = min(backoff * 2, 10.0)
+ 
+     async def _attach_initial_page(self) -> None:
+-        """Find (or create) a page target, attach flattened, enable domains, install dialog bridge."""
++        """Find (or create) a page target that answers, attach flattened, enable domains, install
++        dialog bridge. A tab that never answers (frozen in the background) is skipped, not waited on."""
+         targets = (await self._cdp("Target.getTargets")).get("result", {}).get("targetInfos", [])
+-        page_target = next((t for t in targets if t.get("type") == "page"), None)
+-        if page_target is None:
+-            page_target = (await self._cdp("Target.createTarget", {"url": "about:blank"}))["result"]
+-        attach = await self._cdp("Target.attachToTarget", {"targetId": page_target["targetId"], "flatten": True})
+-        self._page_session_id = sid = attach["result"]["sessionId"]
+-        await self._enable_page_domains(sid, timeout=10.0)
++        pages = _page_targets_live_first(targets)
++        if not pages:
++            pages = [(await self._cdp("Target.createTarget", {"url": "about:blank"}))["result"]]
++        deadline = time.monotonic() + INITIAL_ATTACH_BUDGET_S
++        for index, page in enumerate(pages):
++            remaining = deadline - time.monotonic()
++            if remaining <= 0:
++                break
++            # The last candidate gets the rest of the budget (one slow-starting tab still attaches).
++            wait = min(remaining, 10.0) if index == len(pages) - 1 else min(remaining, PAGE_ANSWER_TIMEOUT_S)
++            sid = await self._attach_live_page(page["targetId"], timeout=wait, as_default=True)
++            if sid is not None:
++                return
++        raise TimeoutError(f"no page target answered within {INITIAL_ATTACH_BUDGET_S:.0f}s "
++                           f"({len(pages)} tried or skipped; background tabs may be frozen)")
++
++    async def _attach_live_page(self, target_id: str, *, timeout: float, as_default: bool = False) -> Optional[str]:
++        """Attach flattened to ``target_id``, enable the page domains and the dialog bridge; the
++        session id, or None (detached again) when the tab does not answer within ``timeout``.
++        ``as_default`` makes it the page session while its domains are enabled (initial attach)."""
++        attach = await self._cdp("Target.attachToTarget", {"targetId": target_id, "flatten": True}, timeout=timeout)
++        sid = attach["result"]["sessionId"]
++        if as_default:
++            self._page_session_id = sid
++        try:
++            await self._enable_page_domains(sid, timeout=timeout)
++        except TimeoutError:
++            if as_default:
++                self._page_session_id = None
++            logger.debug("CDP supervisor %s: page target did not answer in %.1fs; skipping it", self.task_id, timeout)
++            with contextlib.suppress(Exception):
++                await self._cdp("Target.detachFromTarget", {"sessionId": sid}, timeout=timeout)
++            return None
+         await self._install_dialog_bridge(sid)
++        return sid
+ 
+     async def _cdp(self, method: str, params: Optional[dict[str, Any]] = None, *,
+                    session_id: Optional[str] = None, timeout: Optional[float] = 10.0) -> dict[str, Any]:
+diff --git a/tests/tools/test_browser_supervisor_frozen_tab.py b/tests/tools/test_browser_supervisor_frozen_tab.py
+new file mode 100644
+index 00000000000..30c92465a14
+--- /dev/null
++++ b/tests/tools/test_browser_supervisor_frozen_tab.py
+@@ -0,0 +1,133 @@
++"""A frozen background tab must not stop the CDP supervisor from attaching, nor hide the login tab
++from ``focus_page`` (browser_vault save_login/fill on a user's own browser, e.g. Comet over
++``browser.cdp_url``). Frozen tabs accept Target.attachToTarget but never answer Page.enable.
++No real Chrome: ``_cdp`` is replaced by a fake browser."""
++
++from __future__ import annotations
++
++import asyncio
++import threading
++
++import pytest
++
++from tools import browser_supervisor as bs
++
++
++class _FakeBrowser:
++    """Answers CDP like Chromium does; sessions of ``frozen`` targets never answer page-domain calls."""
++
++    def __init__(self, targets: list[dict], frozen: set[str], password_tabs: set[str] | None = None):
++        self.targets, self.frozen, self.password_tabs = targets, frozen, password_tabs or set()
++        self.session_target: dict[str, str] = {}
++        self.detached: list[str] = []
++        self.enabled: list[str] = []
++
++    async def cdp(self, method, params=None, *, session_id=None, timeout=10.0):
++        params = params or {}
++        if method == "Target.getTargets":
++            return {"result": {"targetInfos": self.targets}}
++        if method == "Target.attachToTarget":
++            sid = f"S-{params['targetId']}"
++            self.session_target[sid] = params["targetId"]
++            return {"result": {"sessionId": sid}}
++        if method == "Target.detachFromTarget":
++            self.detached.append(self.session_target.get(params["sessionId"], "?"))
++            return {"result": {}}
++        target = self.session_target.get(session_id or "", "")
++        if target in self.frozen:
++            await asyncio.sleep(timeout)  # never answers: the real _cdp's wait_for gives up here
++            raise TimeoutError(method)
++        if method == "Page.enable":
++            self.enabled.append(target)
++        if method == "Runtime.evaluate":
++            return {"result": {"result": {"value": target in self.password_tabs}}}
++        return {"result": {}}
++
++
++def _page(target_id: str, url: str = "https://example.com/", attached: bool = False) -> dict:
++    return {"targetId": target_id, "type": "page", "url": url, "attached": attached}
++
++
++@pytest.fixture
++def fast(monkeypatch):
++    # raising=False: run against the unpatched module, these tests must fail on behaviour, not setup
++    monkeypatch.setattr(bs, "PAGE_ANSWER_TIMEOUT_S", 0.05, raising=False)
++    monkeypatch.setattr(bs, "INITIAL_ATTACH_BUDGET_S", 1.0, raising=False)
++
++
++def _supervisor(browser: _FakeBrowser) -> bs.CDPSupervisor:
++    sup = bs.CDPSupervisor(task_id="frozen-tab", cdp_url="ws://127.0.0.1:9341/devtools/browser/x")
++    sup._cdp = browser.cdp  # type: ignore[method-assign]
++
++    async def _no_bridge(_sid):
++        return None
++
++    sup._install_dialog_bridge = _no_bridge  # type: ignore[method-assign]
++    return sup
++
++
++def test_initial_attach_skips_a_frozen_first_tab(fast):
++    """The first page target is frozen (Kylie's Comet: an old background shop tab): the attach
++    used to wait on it until start() timed out, so no supervisor existed and the vault saw no page."""
++    browser = _FakeBrowser([_page("FROZEN"), _page("LIVE")], frozen={"FROZEN"})
++    sup = _supervisor(browser)
++    asyncio.run(asyncio.wait_for(sup._attach_initial_page(), timeout=2.0))
++    assert sup._page_session_id == "S-LIVE"
++    assert browser.detached == ["FROZEN"]
++
++
++def test_initial_attach_prefers_the_tab_another_client_drives(fast):
++    """``attached`` marks the tab the browser harness works in: it is awake, so it goes first."""
++    browser = _FakeBrowser([_page("OTHER"), _page("DRIVEN", attached=True)], frozen=set())
++    sup = _supervisor(browser)
++    asyncio.run(sup._attach_initial_page())
++    assert sup._page_session_id == "S-DRIVEN"
++    assert browser.enabled == ["DRIVEN"]
++
++
++def test_initial_attach_with_every_tab_frozen_still_fails_within_budget(fast):
++    browser = _FakeBrowser([_page("A"), _page("B")], frozen={"A", "B"})
++    sup = _supervisor(browser)
++    with pytest.raises(TimeoutError):
++        asyncio.run(asyncio.wait_for(sup._attach_initial_page(), timeout=3.0))
++    assert sup._page_session_id is None
++
++
++def test_single_slow_tab_keeps_the_long_wait(monkeypatch):
++    """A lone tab (Hermes's own fresh Chromium) is never cut off at the short per-tab wait."""
++    monkeypatch.setattr(bs, "PAGE_ANSWER_TIMEOUT_S", 0.01, raising=False)
++    browser = _FakeBrowser([_page("ONLY")], frozen=set())
++    seen: list[float] = []
++    real = browser.cdp
++
++    async def timed(method, params=None, *, session_id=None, timeout=10.0):
++        if method == "Page.enable":
++            seen.append(timeout)
++        return await real(method, params, session_id=session_id, timeout=timeout)
++
++    sup = _supervisor(browser)
++    sup._cdp = timed  # type: ignore[method-assign]
++    asyncio.run(sup._attach_initial_page())
++    assert sup._page_session_id == "S-ONLY"
++    assert seen and seen[0] > 1.0
++
++
++def test_focus_page_finds_the_login_tab_past_a_frozen_one(fast):
++    """save_login's tab search (origin "" + password-field probe) must skip a frozen tab rather than fail."""
++    browser = _FakeBrowser([_page("FROZEN", "https://shop.example/"),
++                            _page("LOGIN", "http://127.0.0.1:8000/login.html")],
++                           frozen={"FROZEN"}, password_tabs={"LOGIN"})
++    sup = _supervisor(browser)
++    loop = asyncio.new_event_loop()
++    thread = threading.Thread(target=loop.run_forever, daemon=True)
++    thread.start()
++    try:
++        sup._loop = loop
++        result = sup.focus_page("", accept="probe", timeout=1.0)
++    finally:
++        loop.call_soon_threadsafe(loop.stop)
++        thread.join(timeout=2)
++        loop.close()
++    assert result == {"ok": True, "url": "http://127.0.0.1:8000/login.html"}
++    assert sup._page_session_id == "S-LOGIN"
++    assert "FROZEN" in browser.detached

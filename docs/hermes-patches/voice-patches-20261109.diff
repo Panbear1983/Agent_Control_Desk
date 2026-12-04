@@ -1,0 +1,208 @@
+diff --git a/cli.py b/cli.py
+index 92c34fd9c36..b8a66247b5c 100644
+--- a/cli.py
++++ b/cli.py
+@@ -872,6 +872,9 @@ class _ChatTurn:
+     stop_event: Optional[threading.Event] = None
+     tts_normal_exit: bool = False
+     voice_prefix: str = ""
++    # Peter 2026-11-08 (local patch): text handed to streaming TTS this turn, so a reply that never
++    # streamed (non-streaming fallback model, e.g. Antigravity) is still read aloud at the end.
++    tts_fed_parts: Optional[list] = None
+ from hermes_cli.cli_chat_turn_mixin import CLIChatTurnMixin
+ 
+ 
+diff --git a/hermes_cli/cli_chat_turn_mixin.py b/hermes_cli/cli_chat_turn_mixin.py
+index fadca305c3b..9f24dc60558 100644
+--- a/hermes_cli/cli_chat_turn_mixin.py
++++ b/hermes_cli/cli_chat_turn_mixin.py
+@@ -23,6 +23,67 @@ from agent.i18n import t
+ from hermes_cli.cli_agent_setup_mixin import _retire_agent
+ 
+ 
++def _unspoken_reply_text(turn, response: str) -> str:
++    """Peter 2026-11-08 (local patch): the part of the final reply that streaming TTS did NOT
++    speak, for the caller to read aloud the batch way ("" when there is nothing left to say).
++
++    - Nothing streamed (Antigravity is an external-process provider without
++      ``supports_streaming``; the speaker thread only got its end sentinel): the whole reply.
++    - The reply streamed (the normal Claude case) and is contained in what was fed: "".
++    - The reply streamed and the turn finalizer then appended to it (the failed-file-edit
++      footer, the partial-stream-recovery explanation): only the appended tail. The streamed
++      part is recognised as the END of what was fed, so interim text spoken before tool calls
++      ("Let me check.") does not hide it.
++    - Interim text streamed, then a fallback model answered without streaming: the whole reply.
++    Interrupted turns and barge-ins stay silent on purpose. Whitespace is ignored when
++    comparing; the returned tail keeps the reply's own line breaks."""
++    if not getattr(turn, "use_streaming_tts", False) or not isinstance(response, str):
++        return ""
++    wanted = " ".join(response.split())
++    if not wanted:
++        return ""
++    result = getattr(turn, "result", None) or {}
++    if result.get("interrupted"):
++        return ""
++    stop_event = getattr(turn, "stop_event", None)
++    if stop_event is not None and stop_event.is_set():
++        return ""  # the user cut in (interrupt / barge-in / record key): stay quiet
++    fed = " ".join("".join(getattr(turn, "tts_fed_parts", None) or []).split())
++    if wanted in fed:
++        return ""
++    spoken = _streamed_reply_head(fed, wanted)
++    if not spoken:
++        return response.strip()
++    # Map the spoken head back onto the original reply by counting non-space characters
++    # (normalising only collapsed whitespace, so those line up one to one).
++    to_skip = len(spoken.replace(" ", ""))
++    pos = 0
++    while to_skip and pos < len(response):
++        if not response[pos].isspace():
++            to_skip -= 1
++        pos += 1
++    return response[pos:].strip()
++
++
++def _streamed_reply_head(fed: str, wanted: str) -> str:
++    """Longest start of ``wanted`` that is also the end of ``fed`` and begins on a word
++    boundary there (both whitespace-normalised); "" when the reply's start never streamed."""
++    start = 0
++    while True:
++        start = fed.find(wanted[0], start)
++        if start < 0:
++            return ""
++        if (start == 0 or fed[start - 1] == " ") and wanted.startswith(fed[start:]):
++            return fed[start:]
++        start += 1
++
++
++def _reply_missed_by_streaming_tts(turn, response: str) -> bool:
++    """True when some of the final reply was not spoken by streaming TTS (see
++    ``_unspoken_reply_text``)."""
++    return bool(_unspoken_reply_text(turn, response))
++
++
+ class CLIChatTurnMixin:
+     """chat() and its per-turn phase helpers."""
+ 
+@@ -278,8 +339,11 @@ class CLIChatTurnMixin:
+             # Barge-in paths (voice key, full-duplex listener) cut playback via this event.
+             self._voice_tts_stop = turn.stop_event
+ 
++            turn.tts_fed_parts = []
++
+             def stream_callback(delta: str):
+                 turn.text_queue.put(delta)
++                turn.tts_fed_parts.append(delta)
+                 # Track what is being spoken so a playback-phase barge capture can be
+                 # checked against it (echo guard).
+                 self._voice_last_tts_text = (self._voice_last_tts_text or "") + delta
+@@ -595,6 +659,16 @@ class CLIChatTurnMixin:
+         # Batch TTS unless streaming TTS already spoke the response.
+         if self._voice_tts and response and not turn.use_streaming_tts:
+             self._voice_speak_response_async(response)
++        elif self._voice_tts and response:
++            # Peter 2026-11-08 (local patch): a non-streaming model (the Antigravity fallback)
++            # sends no text deltas, so streaming TTS was armed but heard nothing and the reply
++            # stayed silent; and a footer appended after streaming (failed file edit, partial
++            # recovery) was never heard. Read aloud only what streaming TTS did not speak.
++            unspoken = _unspoken_reply_text(turn, response)
++            if unspoken:
++                logging.info("voice: %d of %d reply chars were not streamed to TTS; speaking them",
++                             len(unspoken), len(response))
++                self._voice_speak_response_async(unspoken)
+ 
+         # Re-queue the interrupt message (plus any that arrived meanwhile) as the next
+         # prompt. Only reached in busy_input_mode == "interrupt"; "queue" mode routes
+diff --git a/hermes_cli/cli_tui_mixin.py b/hermes_cli/cli_tui_mixin.py
+index f156f9c6eda..93142df1008 100644
+--- a/hermes_cli/cli_tui_mixin.py
++++ b/hermes_cli/cli_tui_mixin.py
+@@ -1373,6 +1373,10 @@ class CLITuiMixin:
+ 
+     def _tui_wake_startup(self):
+         from cli import logger
++        try:
++            self._maybe_auto_enable_voice()  # Peter 2026-11-08 (local patch): voice.auto_enable
++        except Exception as e:
++            logger.debug("voice auto-enable skipped: %s", e)
+         try:
+             self._maybe_start_wake_word()
+         except Exception as e:
+diff --git a/hermes_cli/cli_voice_mixin.py b/hermes_cli/cli_voice_mixin.py
+index 92c2e4af585..047fd4b586e 100644
+--- a/hermes_cli/cli_voice_mixin.py
++++ b/hermes_cli/cli_voice_mixin.py
+@@ -19,6 +19,15 @@ from hermes_constants import is_termux as _is_termux_environment
+ from typing import Optional
+ 
+ 
++def _stdin_is_terminal() -> bool:
++    """Peter 2026-11-08 (local patch): fd 0 is a real terminal (fd level, so prompt_toolkit's
++    stdout patching cannot fool it). Gate for ``voice.auto_enable``."""
++    try:
++        return os.isatty(0)
++    except Exception:
++        return False
++
++
+ def _config_section(name: str) -> dict:
+     """``load_config()[name]`` coerced to a dict.
+ 
+@@ -285,6 +294,16 @@ class CLIVoiceMixin:
+         """Schedule TTS and mark it pending before continuous recording can restart."""
+         if not self._voice_tts or not text:
+             return
++        # Peter 2026-10-25 (local patch): Voice Desk types into this window for "talk to <name>"
++        # and speaks the answer itself, on the device that asked; ~/.voice_desk/live_turn exists
++        # while it does. Skip our own read-aloud then, or the Mac doubles every phone answer.
++        try:
++            import os as _os, time as _time
++            _flag = _os.path.expanduser("~/.voice_desk/live_turn")
++            if _os.path.exists(_flag) and _time.time() - _os.path.getmtime(_flag) < 900:
++                return
++        except OSError:
++            pass
+         self._voice_tts_done.clear()
+         threading.Thread(target=self._voice_speak_response, args=(text,), daemon=True).start()
+         # Barge-in safety net for speak calls outside a chat turn (the agent-turn listener
+@@ -590,6 +609,27 @@ class CLIVoiceMixin:
+         self._voice_tts_done.set()
+         _cprint(f"\n{_DIM}{t('cli.voice.disabled')}{_RST}")
+ 
++    def _maybe_auto_enable_voice(self):
++        """Peter 2026-11-08 (local patch): ``voice.auto_enable: true`` turns voice mode on by itself
++        when an interactive CLI session starts, so speech (``voice.auto_tts``) is on after every
++        restart without typing /voice on. Voice state is per-process and /new, /model and model
++        fallback never reset it, so startup is the one place it is lost. A typed /voice off or a
++        stop phrase still turns it off until the next start."""
++        try:
++            from utils import is_truthy_value
++            wanted = is_truthy_value(_config_section("voice").get("auto_enable", False), default=False)
++        except Exception:
++            return
++        if not wanted or self._voice_mode or not _stdin_is_terminal():
++            return  # headless runs (pipes, workers) never switch the speaker on
++        from cli import logger
++        try:
++            self._enable_voice_mode()
++            logger.info("voice: auto_enable at startup -> voice_mode=%s tts=%s",
++                        self._voice_mode, self._voice_tts)
++        except Exception as e:
++            logger.warning("voice: auto_enable at startup failed: %s", e)
++
+     def _maybe_start_wake_word(self):
+         """Start the wake-word listener at CLI startup if this surface is eligible."""
+         try:
+diff --git a/hermes_cli/config_defaults.py b/hermes_cli/config_defaults.py
+index 50117f6fb1d..66c166c390b 100644
+--- a/hermes_cli/config_defaults.py
++++ b/hermes_cli/config_defaults.py
+@@ -1214,6 +1214,8 @@ DEFAULT_CONFIG = {
+         "submit_mode": "direct",  # TUI: direct submits immediately; draft = editable transcript
+         "max_recording_seconds": 120,
+         "auto_tts": False,
++        # Peter 2026-11-08 (local patch): CLI turns voice mode on by itself at interactive startup.
++        "auto_enable": False,
+         # Desktop remote clients call STT/TTS providers DIRECTLY (config + key fetched over
+         # authenticated REST at session start) instead of relaying via the gateway.
+         "client_direct": True,

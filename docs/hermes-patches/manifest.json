@@ -1,0 +1,222 @@
+{
+  "version": 1,
+  "about": "Peter's local patches to ~/.hermes/hermes-agent (voice). Read by Agent_Control_Desk/hermes_patches.py: `python3 ~/GitHub/Agent_Control_Desk/hermes_patches.py check` says which are still in, `... apply` puts back the missing ones (backs the files up first, never forces). Order matters: patches are applied top to bottom.",
+  "patches": [
+    {
+      "id": "cli-voice-fixes",
+      "diff": "voice-patches-20261109.diff",
+      "runs_in": "cli",
+      "summary": "Hermes terminal windows: stay quiet while Voice Desk answers, voice.auto_enable turns voice on at start, replies that never streamed are still read aloud",
+      "markers": [
+        [
+          "hermes_cli/cli_voice_mixin.py",
+          "voice_desk/live_turn"
+        ],
+        [
+          "hermes_cli/cli_tui_mixin.py",
+          "_maybe_auto_enable_voice"
+        ],
+        [
+          "hermes_cli/cli_chat_turn_mixin.py",
+          "_unspoken_reply_text"
+        ],
+        [
+          "cli.py",
+          "tts_fed_parts"
+        ],
+        [
+          "hermes_cli/config_defaults.py",
+          "(local patch): CLI turns voice mode on by itself"
+        ]
+      ]
+    },
+    {
+      "id": "afplay-ogg-to-wav",
+      "diff": "voice-mode-afplay-ogg-20261109.diff",
+      "runs_in": "cli",
+      "summary": "Mac player no longer cuts an Ogg/Opus voice reply off after about a second (decodes to WAV first)",
+      "markers": [
+        [
+          "tools/voice_mode.py",
+          "_macos_ogg_to_wav"
+        ]
+      ]
+    },
+    {
+      "id": "gateway-live-voice-mode",
+      "diff": "gateway-live-voice-mode-20261109.diff",
+      "runs_in": "gateway",
+      "summary": "Telegram chat voice modes (gateway_voice_mode.json) switch live: the gateway re-reads the file when it changes",
+      "markers": [
+        [
+          "gateway/run_voice.py",
+          "_refresh_voice_modes_if_changed"
+        ],
+        [
+          "gateway/run_inbound.py",
+          "_refresh_voice_modes_if_changed"
+        ]
+      ]
+    },
+    {
+      "id": "gateway-telegram-voice-note",
+      "diff": "gateway-telegram-voice-note-20261109.diff",
+      "runs_in": "gateway",
+      "summary": "A Telegram auto voice reply always goes out as a voice note, even when the voice was made as an MP3 (Jarvis)",
+      "markers": [
+        [
+          "gateway/run_voice.py",
+          "{\"is_voice\": True} if event.source.platform == Platform.TELEGRAM"
+        ]
+      ]
+    },
+    {
+      "id": "vault-frozen-tab",
+      "diff": "vault-frozen-tab-20261109.diff",
+      "runs_in": "gateway",
+      "summary": "Password vault attaches to the tab the browser tool drives and skips frozen tabs (Kylie's Comet)",
+      "markers": [
+        [
+          "tools/browser_supervisor.py",
+          "PAGE_ANSWER_TIMEOUT_S = 3.0"
+        ]
+      ]
+    },
+    {
+      "id": "vault-iframe",
+      "diff": "vault-iframe-20261109.diff",
+      "runs_in": "gateway",
+      "summary": "Password vault finds a login form served from another site inside a frame (momo's account page inside the shop page), fills only a frame of the saved site, and save_login waits for the password step of a two-step login",
+      "markers": [
+        [
+          "tools/browser_supervisor.py",
+          "VAULT_FRAME_WORLD = \"hermes-vault-frame\""
+        ],
+        [
+          "tools/browser_vault_tool.py",
+          "\"error_type\": \"no_password_field\""
+        ]
+      ]
+    },
+    {
+      "id": "agent-vault",
+      "diff": "agent-vault-20261109.diff",
+      "runs_in": "gateway",
+      "summary": "Agents' login vault for Jarvis and Kylie only (shops only, built-in refuse-list for banks/brokers/tax/payments/wallets/crypto, Peter-approved site list via `hermes vault agents add`, key in the macOS Keychain, audit without values); one-time codes from Peter's private Telegram chat with Jarvis or Kylie; file guard covers every profile's vault/ and comet-profile/ plus agent-vault/; agent-vault/ left out of hermes backup",
+      "markers": [
+        [
+          "agent/vault_agents.py",
+          "AGENT_VAULT_PROFILES = (\"orchestrator\", \"assistant\")"
+        ],
+        [
+          "agent/vault_backends/base.py",
+          "the agents' vault, offered to Jarvis and Kylie only"
+        ],
+        [
+          "tools/browser_vault_context.py",
+          "denied_host_reason(o) is None"
+        ],
+        [
+          "tools/browser_vault_tool.py",
+          "\"error_type\": \"site_refused\""
+        ],
+        [
+          "agent/file_safety.py",
+          "_ALL_PROFILE_CREDENTIAL_DIRS"
+        ],
+        [
+          "hermes_cli/backup.py",
+          "the agents' login vault stays on this Mac only"
+        ],
+        [
+          "gateway/run_inbound.py",
+          "_vault_code_intercept"
+        ],
+        [
+          "gateway/session_vault_prompt.py",
+          "dm_code_scope(turn, agent)"
+        ]
+      ]
+    },
+    {
+      "id": "contact-vault",
+      "diff": "contact-vault-20261110.diff",
+      "runs_in": "gateway",
+      "summary": "Peter's contact vault (~/.hermes/contact-vault, key in its own macOS Keychain entry, out of backups): agents look up one person at a time with contact_lookup (deny by default; Jarvis identity/routing, Kylie how-to-write fields, Esther tax-flagged people only; numbers never returned, only the sending gate resolves them), `hermes vault contacts` for Peter's vCard import and notes, audit without contents; file guard covers contact-vault/ for every profile, any letter case. Design: contact-vault-20261110.design.md",
+      "markers": [
+        [
+          "agent/contact_vault.py",
+          "CONTACT_VAULT_DIRNAME = \"contact-vault\""
+        ],
+        [
+          "tools/contact_lookup_tool.py",
+          "name=\"contact_lookup\""
+        ],
+        [
+          "agent/file_safety.py",
+          "_ROOT_SHARED_VAULT_DIRS = (\"agent-vault\", \"contact-vault\")"
+        ],
+        [
+          "hermes_cli/backup.py",
+          "Peter's contact vault stays on this Mac only"
+        ],
+        [
+          "hermes_cli/vault.py",
+          "register_contacts_cli(subs)"
+        ]
+      ]
+    },
+    {
+      "id": "voice-rearm-after-stop",
+      "diff": "voice-rearm-after-stop-20261111.diff",
+      "runs_in": "cli",
+      "summary": "Spoken stop phrase ends the live chat but re-arms voice (Ctrl+B ready) instead of switching it off; typed /voice off still turns it off; opt out voice.rearm_after_stop: false",
+      "markers": [
+        [
+          "hermes_cli/cli_voice_mixin.py",
+          "rearm_after_stop"
+        ]
+      ]
+    },
+    {
+      "id": "terminal-voice-switch",
+      "diff": "terminal-voice-switch-20261118.diff",
+      "runs_in": "cli",
+      "summary": "Hermes terminal windows follow the Agent Control Desk's voice switch: each window re-reads <profile home>/terminal_voice.json ({\"voice\": \"on\"|\"off\"}) at start and every turn and acts only on a change (off = replies not read aloud, mic left alone; on = voice mode + replies read aloud; no file = voice.auto_enable as before); windows opened before the patch follow it after they are reopened, no gateway restart",
+      "markers": [
+        [
+          "hermes_cli/terminal_voice_switch.py",
+          "SWITCH_NAME = \"terminal_voice.json\""
+        ],
+        [
+          "hermes_cli/cli_chat_turn_mixin.py",
+          "the Agent Control Desk's voice switch, re-read every turn"
+        ],
+        [
+          "hermes_cli/cli_tui_mixin.py",
+          "sync_window(self, startup=True)"
+        ]
+      ]
+    },
+    {
+      "id": "voice-mic-recovery",
+      "diff": "voice-mic-recovery-20261117.diff",
+      "runs_in": "cli",
+      "summary": "Hermes terminal windows: Ctrl+B no longer silently does nothing when the Mac audio driver is stuck closing the previous mic stream. A pending close is waited for briefly (3 s), the next open runs under a 5 s deadline, and the window says \"mic unavailable: <reason>\" instead of hanging (Peter 2026-11-17, Kylie's mic-recovery fix, added to the re-apply list 2026-11-18)",
+      "markers": [
+        [
+          "tools/voice_mode.py",
+          "PENDING_CLOSE_WAIT_SECONDS = 3.0"
+        ],
+        [
+          "tools/voice_mode.py",
+          "def _join_until(thread: threading.Thread, deadline: float)"
+        ],
+        [
+          "hermes_cli/cli_voice_mixin.py",
+          "def _mic_unavailable(error: Exception) -> RuntimeError:"
+        ]
+      ]
+    }
+  ]
+}

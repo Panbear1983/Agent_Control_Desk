@@ -1,0 +1,1960 @@
+--- a/agent/vault_backends/base.py
++++ b/agent/vault_backends/base.py
+@@ -130,10 +130,15 @@
+ 
+ def enabled_backends() -> list[LoginBackend]:
+     """Local first (always on), then every detected external manager the user has not turned off."""
++    from agent.vault_agents import profile_allowed
++    from agent.vault_backends.agents import AgentsLoginBackend
+     from agent.vault_backends.local import LocalLoginBackend
+ 
+     cfg = _cfg()
+     out: list[LoginBackend] = [LocalLoginBackend()]
++    # Local patch (Peter 2026-11-09): the agents' vault, offered to Jarvis and Kylie only.
++    if profile_allowed():
++        out.append(AgentsLoginBackend())
+     for cls in external_backend_classes():
+         if is_enabled(cls.name):
+             section = cfg.get(cls.name) or {}
+--- a/agent/vault_backends/unlock.py
++++ b/agent/vault_backends/unlock.py
+@@ -251,3 +251,13 @@
+     if _no_user_can_answer():
+         return False
+     return get_unlock_prompt_callback() is not None
++
++
++def can_ask_code_here() -> bool:
++    """Local patch (Peter 2026-11-09): may enter_code ask the user for a one-time code? A surface can offer
++    the code prompt without the master-password and save-login prompts (Jarvis's and Kylie's private
++    Telegram chats: ``gateway/session_vault_dm_code.py``), so this checks the code prompt itself."""
++    from tools.approval_context import _no_user_can_answer
++    if _no_user_can_answer():
++        return False
++    return get_code_prompt_callback() is not None
+--- a/agent/vault_backend_registry.py
++++ b/agent/vault_backend_registry.py
+@@ -24,10 +24,12 @@
+ 
+ 
+ def _builtin_namespaces() -> tuple[set[str], tuple[str, ...]]:
++    from agent.vault_backends.agents import AgentsLoginBackend
+     from agent.vault_backends.base import external_backend_classes
+     from agent.vault_backends.local import LocalLoginBackend
+ 
+-    classes = (LocalLoginBackend, *external_backend_classes())
++    # Local patch (Peter 2026-11-09): the agents' vault namespace (``agents`` / ``agent_``) is built in too.
++    classes = (LocalLoginBackend, AgentsLoginBackend, *external_backend_classes())
+     names = {cls.name for cls in classes} | {cls.prefix.rstrip(":_") for cls in classes}
+     return names, tuple(cls.prefix for cls in classes)
+ 
+--- a/agent/file_safety.py
++++ b/agent/file_safety.py
+@@ -249,7 +249,23 @@
+ # Control files (auth.json, config.yaml, webhook_subscriptions.json) are
+ # deliberately NOT here (#45947): read-denied, but the user may ask to edit them.
+ _HERMES_PROTECTED_SUBPATHS = (
+-    "state.db", "sessions", "mcp-tokens", "pairing", "vault", "browser-profile", "webapp")
++    "state.db", "sessions", "mcp-tokens", "pairing", "vault", "browser-profile", "webapp",
++    # Local patch (Peter 2026-11-09, agents' vault): Kylie's real browser profile and the shared agents' vault.
++    "comet-profile", "agent-vault")
++
++# Local patch (Peter 2026-11-09, agents' vault): these folders are credentials in EVERY profile, not only
++# the active one (a builder file tool reading Kylie's vault or Comet profile was allowed before).
++_ALL_PROFILE_CREDENTIAL_DIRS = ("vault", "browser-profile", "comet-profile")
++
++
++def _other_profile_credential_dir(resolved: str | Path) -> Optional[Path]:
++    """``<root>/profiles/<any profile>/<vault|browser-profile|comet-profile>`` when ``resolved`` lies in one."""
++    for root in _resolve_each((_hermes_root_path(),)):
++        with suppress(ValueError):
++            parts = Path(resolved).relative_to(root).parts
++            if len(parts) >= 3 and parts[0].lower() == "profiles" and parts[2].lower() in _ALL_PROFILE_CREDENTIAL_DIRS:
++                return root / parts[0] / parts[1] / parts[2]
++    return None
+ 
+ 
+ def _classify_write_denial(path: str, *, entry: bool = False) -> Optional[str]:
+@@ -299,6 +315,8 @@
+             with suppress(Exception):
+                 if _is_under(resolved, os.path.realpath(os.path.join(str(base), sub))):
+                     return "credential"
++    if _other_profile_credential_dir(resolved) is not None:
++        return "credential"
+ 
+     safe_roots = get_safe_write_roots()
+     if safe_roots and not any(_is_under(resolved, root) for root in safe_roots):
+@@ -369,6 +387,13 @@
+     ("webapp",
+      "is the Hermes Webapp sign-in directory and cannot be read directly.",
+      "is a Hermes Webapp sign-in file (the browser credential or its sign-in records) and cannot be read directly."),
++    # Local patch (Peter 2026-11-09): Kylie's real browser profile (cookies of signed-in shops) and the agents' vault.
++    ("comet-profile",
++     "is a real browser profile (signed-in cookies) and cannot be read directly.",
++     "is inside a real browser profile (signed-in cookies) and cannot be read directly."),
++    ("agent-vault",
++     "is the agents' login vault and cannot be read directly (browser_vault fills its logins server-side).",
++     "is inside the agents' login vault and cannot be read directly (browser_vault fills its logins server-side)."),
+ )
+ 
+ 
+@@ -413,6 +438,9 @@
+                     break
+             if reason:
+                 break
++        if reason is None and _other_profile_credential_dir(resolved) is not None:
++            reason = ("is another profile's vault or browser profile (saved logins / signed-in cookies) and cannot "
++                      "be read directly." + _DID_SUFFIX)
+         if reason is None and resolved.name.lower() in _BLOCKED_PROJECT_ENV_BASENAMES:
+             reason = (
+                 "is a secret-bearing environment file and cannot be read to prevent credential "
+--- a/tools/browser_vault_context.py
++++ b/tools/browser_vault_context.py
+@@ -28,10 +28,16 @@
+ 
+ 
+ def saved_origins(meta) -> list[str]:
+-    """The exact origins a vault item may be filled on (several for manager items)."""
+-    return list(meta.allowed_origins) or ([str(meta.origin)] if meta.origin else [])
++    """The exact origins a vault item may be filled on (several for manager items). Local patch (Peter
++    2026-11-09): an origin on the built-in deny-list (banks, brokers, tax, payments, wallets, crypto:
++    ``agent.vault_agents.denied_host_reason``) is dropped for every backend and every profile, so no
++    agent fills or mints a code there whatever vault the login came from."""
++    from agent.vault_agents import denied_host_reason
+ 
++    origins = list(meta.allowed_origins) or ([str(meta.origin)] if meta.origin else [])
++    return [o for o in origins if denied_host_reason(o) is None]
+ 
++
+ def snapshot_refusal(backend, handle, meta, page_origin):
+     """Inside ``fill_context``: ``None`` when the item still binds ``page_origin``, else the refusal.
+     Only a backend with its own context is re-read (the built-in managers' metadata read is a full
+--- a/tools/browser_vault_tool.py
++++ b/tools/browser_vault_tool.py
+@@ -43,6 +43,15 @@
+ # Availability check
+ # ---------------------------------------------------------------------------
+ 
++def _vault_tool_turned_off() -> bool:
++    """Local patch (Peter 2026-11-09): ``vault.browser_vault: false`` in a profile's config takes the tool
++    away from that profile (Esther and Wanna Buffet: logins are for Jarvis and Kylie only)."""
++    from hermes_cli.config import load_config_readonly
++
++    section = load_config_readonly().get("vault") or {}
++    return isinstance(section, dict) and section.get("browser_vault") is False
++
++
+ def _check_vault_available() -> bool:
+     """Schema-gate: the vault rides with the browser. An empty vault still needs save_login so the
+     agent can offer to remember a login the first time it meets a form; hiding the tool until an item
+@@ -50,6 +59,8 @@
+     from agent.browser_page_registry import list_providers
+     from tools.browser_session_cdp import get_cdp_override_raw
+     from tools.browser_use_cli import browser_exec_available
++    if _vault_tool_turned_off():
++        return False
+     return bool(browser_exec_available() or get_cdp_override_raw() or list_providers())
+ 
+ 
+@@ -235,6 +246,20 @@
+     return (origin or focused.get("url")) if focused.get("ok") else None
+ 
+ 
++def _refused_site_error(origin: str) -> Optional[dict[str, Any]]:
++    """Local patch (Peter 2026-11-09, agents' vault): the refusal for a bank, broker, tax, payment, wallet
++    or crypto site (built-in deny-list, every profile), else None. Nothing is asked, read or written there."""
++    from agent.vault_agents import denied_host_reason
++
++    reason = denied_host_reason(origin)
++    if reason is None:
++        return None
++    return {"success": False, "error_type": "site_refused",
++            "error": (f"Refused: {origin} is on the agents' refuse-list ({reason}). Agents never fill logins, codes "
++                      "or cards on bank, broker, tax, payment, wallet or crypto sites. Tell the user to do this step "
++                      "themselves.")}
++
++
+ def _bound_page_origin(task_id: str, meta: Any, probe_kind: str) -> str | dict[str, Any]:
+     """The origin guard every fill of a stored secret (password, one-time code, card, address) passes
+     BEFORE the backend resolves any value: the page origin when it is one of the item's saved origins,
+@@ -243,6 +268,9 @@
+     which re-asserts it inside the page immediately before the write (navigation between check and fill)."""
+     allowed = saved_origins(meta)
+     if not allowed:
++        refused = _refused_site_error(meta.origin) if meta.origin else None
++        if refused is not None:
++            return refused
+         return {"success": False, "error_type": "no_origin",
+                 "error": f"Vault item {meta.id!r} has no bound origin; {meta.kind} items are filled only on "
+                          "the site they were saved for."}
+@@ -347,6 +375,9 @@
+     origin = _current_page_origin(effective_task_id)
+     if not origin:
+         return json.dumps({"success": False, "error": "Open the site's login page first; the login is saved for that page's origin."})
++    refused = _refused_site_error(origin)
++    if refused is not None:
++        return json.dumps(refused)
+     # Two-step logins (phone/email first, the password box created on step 2): with no password field anywhere
+     # the search above keeps the page AROUND a login frame (momo: www, not account), so asking now would bind
+     # the login to the wrong site. Refuse before asking; only a page that answers "no password field" refuses.
+@@ -408,7 +439,7 @@
+     their surface for the code their phone/email/app shows. The code goes into the page over the supervisor
+     socket and never enters the conversation. A saved login's code is only minted on its saved origin(s)."""
+     from agent.redact import register_vault_redaction_value
+-    from agent.vault_backends.unlock import can_prompt_here, get_code_prompt_callback
++    from agent.vault_backends.unlock import can_ask_code_here, get_code_prompt_callback
+     from agent.vault_login_classifier import LoginControl, build_fill_js, build_inspection_js, build_otp_fills, classify_otp_controls
+ 
+     effective_task_id = task_id or "default"
+@@ -426,6 +457,9 @@
+         origin = _current_page_origin(effective_task_id)
+         if not origin:
+             return json.dumps({"success": False, "error": "No page with a code field is open."})
++        refused = _refused_site_error(origin)
++        if refused is not None:
++            return json.dumps(refused)
+     site = origin.split("://", 1)[-1]
+ 
+     nonce = secrets.token_hex(8)
+@@ -460,7 +494,7 @@
+         if written is not None:
+             return written
+     prompt = get_code_prompt_callback()
+-    if prompt is None or not can_prompt_here():
++    if prompt is None or not can_ask_code_here():
+         return json.dumps({"success": False, "error_type": "prompt_unavailable",
+                            "error": (f"{site} asks for a one-time code and this session cannot ask the user (headless/cron/API). "
+                                      "Save an authenticator key for this login so codes can be generated automatically.")})
+@@ -691,6 +725,9 @@
+ def _handle_vault(args: dict[str, Any], **kwargs) -> str:
+     tid = kwargs.get("task_id")
+     action = str(args.get("action") or "")
++    if _vault_tool_turned_off():
++        return json.dumps({"success": False, "error_type": "vault_off",
++                           "error": "browser_vault is turned off for this profile (vault.browser_vault: false)."})
+     handle, label = str(args.get("handle") or ""), str(args.get("label") or "")
+     if action == "list":
+         return browser_vault_list()
+--- a/hermes_cli/backup.py
++++ b/hermes_cli/backup.py
+@@ -88,6 +88,9 @@
+     # Real-profile browsing snapshot (browser.use_real_profile): copies of the user's Cookies /
+     # Login Data — a credential store that must NOT enter an archive. Regenerated on next launch.
+     "browser-profile",
++    # Local patch (Peter 2026-11-09): the agents' login vault stays on this Mac only (its key is in the
++    # macOS Keychain anyway; a lost store is rebuilt with `hermes vault agents add`, one site at a time).
++    "agent-vault",
+     # Python dependency trees (plugin / MCP-server venvs) — regenerated by reinstalling.
+     ".venv", "venv", "site-packages",
+     # Tool / build caches — all regeneratable.
+--- a/hermes_cli/vault.py
++++ b/hermes_cli/vault.py
+@@ -280,6 +280,10 @@
+         "migrate", help="Move the vault key to the OS keychain or back to vault.key (verified before the old copy is removed)")
+     p_migrate.add_argument("--to", choices=["keychain", "file"], required=True, help="Destination for the key")
+     p_migrate.set_defaults(_vault_handler=_cmd_key)
++
++    # Local patch (Peter 2026-11-09): `hermes vault agents ...`, the agents' login vault (Jarvis + Kylie).
++    from hermes_cli.vault_agents_cli import register_agents_cli
++    register_agents_cli(subs)
+ 
+ 
+ def vault_command(args) -> None:
+--- a/gateway/session_vault_prompt.py
++++ b/gateway/session_vault_prompt.py
+@@ -40,7 +40,11 @@
+     Tool workers inherit them through ``tools.thread_context.propagate_context_to_thread``."""
+     from gateway.run_turn_progress import local_viewer_turn
+     if not local_viewer_turn(turn):
+-        yield
++        # Local patch (Peter 2026-11-09, agents' vault): Jarvis's and Kylie's PRIVATE Telegram chats get the
++        # one-time-code prompt only (gateway/session_vault_dm_code.py); every other non-local turn: nothing.
++        from gateway.session_vault_dm_code import dm_code_scope
++        with dm_code_scope(turn, agent):
++            yield
+         return
+     from agent.vault_backends import unlock
+     authority, session_id, _generation = turn._approval_owner
+--- a/gateway/run_inbound.py
++++ b/gateway/run_inbound.py
+@@ -1145,8 +1145,13 @@
+         from gateway.session_ingress import executing_admission
+         if not event.allow_gateway_control or getattr(event, "_fifo_only", False) or executing_admission.get():
+             return None
+-        _reply = self._hm_update_prompt_reply(event, _quick_key)
++        # Local patch (Peter 2026-11-09, agents' vault): a one-time code typed into Jarvis's or Kylie's private
++        # Telegram chat is consumed here, before admission, so it is never stored as a message.
++        from gateway.session_vault_dm_code import intercept as _vault_code_intercept
++        _reply = await _vault_code_intercept(self, event, source, _quick_key)
+         if _reply is None:
++            _reply = self._hm_update_prompt_reply(event, _quick_key)
++        if _reply is None:
+             _reply = await self._hm_clarify_reply(event, source, _quick_key)
+         if _reply is None:
+             _reply = await self._hm_slash_confirm_reply(event, _quick_key)
+--- a/tests/tools/test_browser_vault_origin_guard.py
++++ b/tests/tools/test_browser_vault_origin_guard.py
+@@ -107,11 +107,13 @@
+     return patch.object(browser_vault_tool, "_ensure_supervisor", return_value=page)
+ 
+ 
+-def _login(store, origin="https://bank.example", otp=True):
++def _login(store, origin="https://login.example", otp=True):
+     secret = {"identifier_type": "username", "identifier": "tester", "password": _PASSWORD}
+     if otp:
+         secret["otp_secret"] = _OTP_SEED
+-    return store.add_item("login", "Bank", secret, origin=origin)
++    # Local patch (agents' vault, 2026-11-09): was "bank.example"; bank sites are now refused outright
++    # (tests/tools/test_browser_vault_agents.py), so the origin guard is exercised on a neutral site.
++    return store.add_item("login", "Shop", secret, origin=origin)
+ 
+ 
+ def _refused_before_resolution(out: dict, backend: _RecordingBackend, page: _FakePage):
+@@ -138,13 +140,13 @@
+ 
+         store, backend, asked = vault
+         meta = _login(store)
+-        page = _FakePage("https://bank.example/2fa", _OTP_CONTROLS)
++        page = _FakePage("https://login.example/2fa", _OTP_CONTROLS)
+         with _on_page(page):
+             out = json.loads(browser_vault_tool.browser_vault_enter_code(meta.id, task_id="t"))
+-        assert out["success"] is True and out["source"] == "local" and out["origin"] == "https://bank.example"
++        assert out["success"] is True and out["source"] == "local" and out["origin"] == "https://login.example"
+         assert backend.resolved == ["otp"] and asked == []
+         [write] = page.writes
+-        assert '"https://bank.example"' in write  # the in-page origin assert names the saved origin
++        assert '"https://login.example"' in write  # the in-page origin assert names the saved origin
+ 
+     def test_a_code_without_a_saved_item_is_still_asked_of_the_user(self, vault):
+         from tools import browser_vault_tool
+@@ -197,7 +199,7 @@
+         from tools import browser_vault_tool
+ 
+         store, backend, _ = vault
+-        page = _FakePage("https://bank.example/login", _LOGIN_CONTROLS)
++        page = _FakePage("https://login.example/login", _LOGIN_CONTROLS)
+ 
+         def prompt(origin, host):
+             page.href = "https://elsewhere.example/login"
+@@ -206,5 +208,5 @@
+         unlock_mod.set_save_login_prompt_callback(prompt)
+         with _on_page(page):
+             out = json.loads(browser_vault_tool.browser_vault_save_login(task_id="t"))
+-        assert [m.origin for m in store.list_items()] == ["https://bank.example"]
++        assert [m.origin for m in store.list_items()] == ["https://login.example"]
+         _refused_before_resolution(out["fill"], backend, page)
+--- /dev/null
++++ b/agent/vault_agents.py
+@@ -0,0 +1,355 @@
++"""The agents' login vault (local patch, Peter 2026-11-09): shop logins for Jarvis and Kylie only.
++
++A store apart from every profile's own vault and from Peter's own password stores, under
++``<hermes root>/agent-vault/``:
++
++- ``vault.json.enc``  same Fernet format as the per-profile vault (``VaultStore``), logins only;
++- the key            in the macOS Keychain (``agent/vault_agents_keychain.py``), never in a file here,
++                      so a backup or a copied folder holds ciphertext only;
++- ``policy.json``    the shop sites Peter approved, one exact origin each (``allowed_sites``), plus
++                      names he added to the refuse-list (``extra_denied``); written only by
++                      ``hermes vault agents`` at a real terminal;
++- ``audit.jsonl``    who added, removed or released which site's login, and when. Never a value.
++
++Rules, checked on every list, fill and code (``agent/vault_backends/agents.py``), so editing
++``policy.json`` by hand cannot widen them:
++
++- only the profiles in ``AGENT_VAULT_PROFILES`` (orchestrator = Jarvis, assistant = Kylie) see or use it;
++- only ``kind=login`` (cards and addresses are refused at add);
++- a site is used only while its exact origin is on ``allowed_sites`` AND is not refused by the
++  built-in deny-list (banks, brokers, tax and government, payments, wallets, crypto) or Peter's extra names;
++- non-ASCII and punycode (``xn--``) hosts are refused outright: no look-alike can pass as a shop.
++
++All agents run as Peter's one macOS user, so this stops ordinary tools, mistakes and prompt-injected
++pages; it is not a wall against code running as that user (see the design report, t_6c4e94ec).
++"""
++
++from __future__ import annotations
++
++import json
++import os
++import re
++import time
++from contextlib import suppress
++from pathlib import Path
++from typing import Any, Optional
++
++from agent.vault_store import VaultError, VaultItemMeta, VaultStore, normalize_origin
++
++AGENT_VAULT_DIRNAME = "agent-vault"
++# Jarvis (orchestrator) and Kylie (assistant). Fixed in code: policy.json cannot add a profile.
++AGENT_VAULT_PROFILES = ("orchestrator", "assistant")
++HANDLE_PREFIX = "agent_"
++_STORE_PREFIX = "vault_"
++
++# ── deny-list ────────────────────────────────────────────────────────────────────────────────────
++# Matched on the lowercase ASCII host. A domain entry matches the host itself and every subdomain.
++_DENY_DOMAINS: dict[str, tuple[str, ...]] = {
++    "bank": (
++        "ctbcbank.com", "cathaybk.com.tw", "cathayholdings.com", "esunbank.com", "esunbank.com.tw",
++        "taishinbank.com.tw", "fubon.com", "megabank.com.tw", "firstbank.com.tw", "hncb.com.tw",
++        "sinopac.com", "richart.tw", "linebank.com.tw", "nextbank.com.tw", "landbank.com.tw",
++        "tcb-bank.com.tw", "bot.com.tw", "scsb.com.tw", "kgibank.com", "feib.com.tw", "dbs.com.tw",
++        "hsbc.com.tw", "citibank.com.tw", "sc.com", "chase.com", "wellsfargo.com", "post.gov.tw",
++    ),
++    "broker": (
++        "yuanta.com.tw", "yuanta.com", "capital.com.tw", "sinotrade.com.tw", "masterlink.com.tw",
++        "kgi.com.tw", "kgieworld.com.tw", "cathaysec.com.tw", "esunsec.com.tw", "schwab.com",
++        "interactivebrokers.com", "ibkr.com", "firstrade.com", "moomoo.com", "futuhk.com", "futunn.com",
++        "futuholdings.com", "robinhood.com", "etrade.com", "fidelity.com", "vanguard.com", "alpaca.markets",
++    ),
++    "tax or government": ("etax.nat.gov.tw", "nhi.gov.tw", "irs.gov"),
++    "payment, wallet or crypto": (
++        "paypal.com", "stripe.com", "pay.line.me", "jkopay.com", "pxpay.com.tw", "icashpay.com.tw",
++        "icash.com.tw", "easycard.com.tw", "easywallet.com.tw", "wise.com", "transferwise.com",
++        "binance.com", "maicoin.com", "bitopro.com", "coinbase.com", "kraken.com", "okx.com",
++        "bybit.com", "crypto.com", "metamask.io", "venmo.com", "cash.app", "pay.google.com",
++        "payments.google.com", "appleid.apple.com",
++    ),
++}
++# Anywhere in the host.
++_DENY_HOST_WORDS: dict[str, tuple[str, ...]] = {
++    "bank": ("bank",),
++    "broker": ("securities", "broker", "invest", "futures"),
++    "payment, wallet or crypto": ("paypal", "wallet", "crypto", "coin"),
++}
++# Item labels and names Peter types (lowercased substring).
++_DENY_LABEL_WORDS: dict[str, tuple[str, ...]] = {
++    "bank": ("bank", "銀行", "郵局"),
++    "broker": ("securities", "broker", "證券", "券商", "期貨", "futures", "invest", "投資"),
++    "tax or government": ("tax", "稅", "健保", "政府"),
++    "payment, wallet or crypto": (
++        "paypal", "line pay", "apple pay", "google pay", "wallet", "錢包", "支付", "街口", "全支付",
++        "悠遊付", "一卡通", "icash", "crypto", "加密貨幣", "虛擬貨幣", "bitcoin",
++    ),
++}
++_LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
++
++
++def _host_of(url_or_origin: str) -> str:
++    return normalize_origin(url_or_origin).split("://", 1)[1].rsplit(":", 1)[0].strip("[]").rstrip(".")
++
++
++def _host_reason(host: str, extra: tuple[str, ...] = ()) -> Optional[str]:
++    if not host.isascii() or any(label.startswith("xn--") for label in host.split(".")):
++        return "a non-ASCII (look-alike) site name"
++    labels = host.split(".")
++    if "gov" in labels:
++        return "tax or government"
++    for category, domains in _DENY_DOMAINS.items():
++        if any(host == d or host.endswith("." + d) for d in domains):
++            return category
++    for category, words in _DENY_HOST_WORDS.items():
++        if any(w in host for w in words):
++            return category
++    if any(label.endswith("pay") for label in labels):
++        return "payment, wallet or crypto"
++    if any(label.startswith("tax") or label.endswith("tax") for label in labels):
++        return "tax or government"
++    for name in extra:
++        if name and name in host:
++            return f"on Peter's refuse-list ({name})"
++    return None
++
++
++def denied_reason(origin: str, label: str = "", extra: tuple[str, ...] = ()) -> Optional[str]:
++    """Why the agents may never use a login for ``origin`` (or one labelled ``label``), else None.
++    Built in; ``extra`` (Peter's names from policy.json) can only add refusals."""
++    try:
++        host = _host_of(origin)
++    except VaultError:
++        return "not a website address"
++    reason = _host_reason(host.lower(), tuple(e.lower() for e in extra))
++    if reason:
++        return reason
++    text = (label or "").lower()
++    for category, words in _DENY_LABEL_WORDS.items():
++        if any(w in text for w in words):
++            return category
++    for name in extra:
++        if name and name.lower() in text:
++            return f"on Peter's refuse-list ({name})"
++    return None
++
++
++def denied_host_reason(origin: str) -> Optional[str]:
++    """The built-in refusal for a page origin (no policy file, no label): used by every browser_vault
++    fill, code and save in every profile, so no agent fills a bank, broker, tax or wallet page."""
++    try:
++        return _host_reason(_host_of(origin).lower())
++    except VaultError:
++        return None
++
++
++def site_problem(origin: str, label: str = "", extra: tuple[str, ...] = ()) -> Optional[str]:
++    """Why ``origin`` cannot be an agents' site (deny-list, scheme), else None."""
++    reason = denied_reason(origin, label, extra)
++    if reason:
++        return f"refused: {reason}"
++    norm = normalize_origin(origin)
++    if not norm.startswith("https://") and _host_of(norm) not in _LOOPBACK_HOSTS:
++        return "refused: shop logins are used on https:// sites only"
++    return None
++
++
++# ── where, who ──────────────────────────────────────────────────────────────────────────────────
++
++def agent_vault_dir() -> Path:
++    """``<hermes root>/agent-vault``: one folder for the whole install, outside every profile."""
++    from hermes_constants import get_default_hermes_root, get_hermes_home
++
++    return get_default_hermes_root(home=get_hermes_home()) / AGENT_VAULT_DIRNAME
++
++
++def current_profile() -> str:
++    from hermes_constants import get_hermes_home, profile_name_for_home
++
++    return profile_name_for_home(get_hermes_home()) or ""
++
++
++def profile_allowed(profile: Optional[str] = None) -> bool:
++    return (current_profile() if profile is None else profile) in AGENT_VAULT_PROFILES
++
++
++# ── store ───────────────────────────────────────────────────────────────────────────────────────
++
++def _keychain_for(base: Path):
++    """Factory seam: tests replace it with an in-memory keychain (they never touch the real one)."""
++    from agent.vault_agents_keychain import MacKeychain
++
++    return MacKeychain(base)
++
++
++class AgentVaultStore(VaultStore):
++    """``VaultStore`` whose key lives only in the macOS Keychain: never a ``vault.key`` here."""
++
++    def __init__(self, base_dir: Optional[Path] = None):
++        super().__init__(base_dir if base_dir is not None else agent_vault_dir())
++        self._keychain = _keychain_for(self._base)
++
++    def _key(self) -> bytes:
++        from cryptography.fernet import Fernet
++
++        self._ensure_dir()
++        key = self._keychain.load()
++        if key:
++            return key
++        if self._has_ciphertext():
++            raise VaultError("The agents' vault key is not in the macOS Keychain (it may be locked or the entry "
++                             "was removed). Nothing was changed. `hermes vault agents key` shows where it is expected.")
++        key = Fernet.generate_key()
++        self._keychain.store(key)
++        return key
++
++    def migrate_key(self, target: str) -> str:  # pragma: no cover - guard, never a code path here
++        raise VaultError("the agents' vault key always stays in the macOS Keychain")
++
++    @property
++    def base(self) -> Path:
++        return self._base
++
++
++def get_agent_vault_store() -> AgentVaultStore:
++    return AgentVaultStore()
++
++
++def to_handle(store_id: str) -> str:
++    return HANDLE_PREFIX + store_id[len(_STORE_PREFIX):] if store_id.startswith(_STORE_PREFIX) else ""
++
++
++def to_store_id(handle: str) -> str:
++    return _STORE_PREFIX + handle[len(HANDLE_PREFIX):] if handle.startswith(HANDLE_PREFIX) else ""
++
++
++# ── policy ──────────────────────────────────────────────────────────────────────────────────────
++
++def _policy_path(base: Optional[Path] = None) -> Path:
++    return (base or agent_vault_dir()) / "policy.json"
++
++
++def load_policy(base: Optional[Path] = None) -> dict[str, Any]:
++    """``{"allowed_sites": [origin, ...], "extra_denied": [name, ...]}``; a broken file allows nothing."""
++    try:
++        data = json.loads(_policy_path(base).read_text(encoding="utf-8"))
++    except FileNotFoundError:
++        data = {}
++    except (OSError, ValueError):
++        return {"allowed_sites": [], "extra_denied": [], "broken": True}
++    if not isinstance(data, dict):
++        return {"allowed_sites": [], "extra_denied": [], "broken": True}
++    sites, extra = [], []
++    for value in data.get("allowed_sites") or []:
++        with suppress(VaultError, TypeError, AttributeError):
++            sites.append(normalize_origin(str(value)))
++    for value in data.get("extra_denied") or []:
++        if isinstance(value, str) and value.strip():
++            extra.append(value.strip().lower())
++    return {"allowed_sites": sites, "extra_denied": extra}
++
++
++def save_policy(policy: dict[str, Any], base: Optional[Path] = None) -> None:
++    from utils import atomic_write_bytes
++
++    path = _policy_path(base)
++    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
++    body = {"allowed_sites": sorted(set(policy.get("allowed_sites") or [])),
++            "extra_denied": sorted(set(policy.get("extra_denied") or []))}
++    atomic_write_bytes(path, (json.dumps(body, indent=2) + "\n").encode("utf-8"), mode=0o600, fsync_dir=True)
++
++
++def usable_origin(origin: Optional[str], label: str, policy: dict[str, Any]) -> Optional[str]:
++    """``origin`` when the agents may use a login for it right now, else None."""
++    if not origin:
++        return None
++    try:
++        norm = normalize_origin(origin)
++    except VaultError:
++        return None
++    if norm not in policy.get("allowed_sites", []):
++        return None
++    if site_problem(norm, label, tuple(policy.get("extra_denied", []))):
++        return None
++    return norm
++
++
++# ── audit ───────────────────────────────────────────────────────────────────────────────────────
++
++_AUDIT_FIELDS = ("action", "site", "handle", "profile", "by", "ok", "reason")
++
++
++def audit(action: str, *, base: Optional[Path] = None, **fields: Any) -> None:
++    """Append one line to audit.jsonl. Only the listed, non-secret fields are ever written."""
++    record: dict[str, Any] = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "action": action}
++    for key in _AUDIT_FIELDS[1:]:
++        if key in fields and fields[key] is not None:
++            value = fields[key]
++            record[key] = value if isinstance(value, bool) else str(value)[:200]
++    path = (base or agent_vault_dir()) / "audit.jsonl"
++    with suppress(OSError):
++        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
++        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
++        with os.fdopen(fd, "a", encoding="utf-8") as fh:
++            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
++
++
++def read_audit(limit: int = 50, base: Optional[Path] = None) -> list[dict[str, Any]]:
++    path = (base or agent_vault_dir()) / "audit.jsonl"
++    try:
++        lines = path.read_text(encoding="utf-8").splitlines()
++    except OSError:
++        return []
++    out = []
++    for line in lines[-limit:]:
++        with suppress(ValueError):
++            out.append(json.loads(line))
++    return out
++
++
++# ── admin operations (``hermes vault agents``) ──────────────────────────────────────────────────
++
++def add_site_login(origin: str, label: str, identifier: str, password: str, otp_secret: str = "",
++                   *, by: str = "terminal") -> VaultItemMeta:
++    """Approve ``origin`` and save its login in one step. Refused origins never reach the store."""
++    policy = load_policy()
++    norm = normalize_origin(origin)
++    problem = site_problem(norm, label, tuple(policy["extra_denied"]))
++    if problem:
++        audit("add", site=norm, by=by, ok=False, reason=problem)
++        raise VaultError(f"{norm} {problem}. The agents' vault holds shop logins only.")
++    identifier = identifier.strip()
++    id_type = "email" if "@" in identifier else ("phone" if identifier.lstrip("+").isdigit() else "username")
++    secret = {"identifier_type": id_type, "identifier": identifier, "password": password,
++              **({"otp_secret": otp_secret} if otp_secret.strip() else {})}
++    meta = get_agent_vault_store().add_item("login", label, secret, origin=norm)
++    if norm not in policy["allowed_sites"]:
++        policy["allowed_sites"].append(norm)
++        save_policy(policy)
++    audit("add", site=norm, handle=to_handle(meta.id), by=by, ok=True)
++    return meta
++
++
++def remove_site(origin: str, *, by: str = "terminal") -> int:
++    """Take ``origin`` off the allow-list and delete every agents' login saved for it."""
++    norm = normalize_origin(origin)
++    policy = load_policy()
++    store = get_agent_vault_store()
++    removed = 0
++    for meta in store.list_items():
++        if meta.origin == norm and store.remove_item(meta.id):
++            removed += 1
++    if norm in policy["allowed_sites"]:
++        policy["allowed_sites"].remove(norm)
++        save_policy(policy)
++    audit("remove", site=norm, by=by, ok=True, reason=f"{removed} login(s) deleted")
++    return removed
++
++
++def add_refused_name(name: str, *, by: str = "terminal") -> None:
++    name = name.strip().lower()
++    if not name or not re.fullmatch(r"[\w.\-]+", name):
++        raise VaultError("a refuse-list name is one word or domain, e.g. 'examplebank' or 'example.com'")
++    policy = load_policy()
++    if name not in policy["extra_denied"]:
++        policy["extra_denied"].append(name)
++        save_policy(policy)
++    audit("refuse_add", site=name, by=by, ok=True)
+--- /dev/null
++++ b/agent/vault_agents_keychain.py
+@@ -0,0 +1,69 @@
++"""macOS Keychain entry for the agents' vault key (``agent/vault_agents.py``), through ``/usr/bin/security``.
++
++Why not the ``keyring`` package (``vault.key_storage: keychain``): it is not installed in this Hermes
++environment, and installing the ``keychain`` extra re-syncs the whole shared venv under a running
++gateway. ``/usr/bin/security`` ships with macOS and needs nothing installed.
++
++The key never appears on a command line: it is written through ``security -i`` (commands read from
++stdin, so ``ps`` shows only ``security -i``) and read back from ``find-generic-password -w``'s stdout.
++The entry is new and agents-only (service ``hermes-agents-vault-key``); no other keychain item is read
++or changed. Like every keychain item, it is readable by programs running as Peter's macOS user.
++"""
++
++from __future__ import annotations
++
++import hashlib
++import subprocess
++from pathlib import Path
++from typing import Optional
++
++from agent.vault_store import VaultError
++
++SECURITY = "/usr/bin/security"
++SERVICE = "hermes-agents-vault-key"
++_NOT_FOUND = 44  # errSecItemNotFound as security(1) exits
++_TIMEOUT_S = 20
++
++
++def account_for(base: Path) -> str:
++    """One entry per agent-vault folder (a test root never lands on the real entry)."""
++    digest = hashlib.sha256(str(Path(base).resolve()).encode("utf-8")).hexdigest()[:12]
++    return f"agent-vault-{digest}"
++
++
++class MacKeychain:
++    def __init__(self, base: Path, service: str = SERVICE):
++        self.service = service
++        self.account = account_for(base)
++
++    def _run(self, argv: list[str], stdin: Optional[str] = None) -> subprocess.CompletedProcess:
++        try:
++            return subprocess.run(argv, input=stdin, capture_output=True, text=True, timeout=_TIMEOUT_S, check=False)
++        except (OSError, subprocess.TimeoutExpired) as exc:
++            raise VaultError(f"the macOS Keychain did not answer ({type(exc).__name__}); is it locked?") from exc
++
++    def load(self) -> Optional[bytes]:
++        res = self._run([SECURITY, "find-generic-password", "-s", self.service, "-a", self.account, "-w"])
++        if res.returncode == _NOT_FOUND:
++            return None
++        if res.returncode != 0:
++            raise VaultError(f"the macOS Keychain refused to give the agents' vault key (security exit {res.returncode})")
++        value = res.stdout.strip()
++        return value.encode("ascii") if value else None
++
++    def store(self, key: bytes) -> None:
++        text = key.decode("ascii")
++        if not text or any(not (ch.isalnum() or ch in "-_=") for ch in text):
++            raise VaultError("refusing to store a key that is not a Fernet key")
++        command = f"add-generic-password -U -s {self.service} -a {self.account} -w {text}\n"
++        res = self._run([SECURITY, "-i"], stdin=command)
++        del command
++        if res.returncode != 0 or self.load() != key:
++            raise VaultError("could not save the agents' vault key in the macOS Keychain; nothing was saved")
++
++    def delete(self) -> bool:
++        res = self._run([SECURITY, "delete-generic-password", "-s", self.service, "-a", self.account])
++        return res.returncode in (0, _NOT_FOUND)
++
++    def describe(self) -> str:
++        return f"macOS Keychain, service {self.service!r}, account {self.account!r}"
+--- /dev/null
++++ b/agent/vault_backends/agents.py
+@@ -0,0 +1,81 @@
++"""The agents' login vault as a ``browser_vault`` login backend (handles ``agent_…``).
++
++Every call re-checks the rules of ``agent/vault_agents.py``: the active profile must be Jarvis or
++Kylie, and the item's site must be on Peter's allow-list and off the deny-list. A login that fails any
++rule is invisible (not listed, no metadata), so ``browser_vault`` refuses it before any secret is
++read. ``fill_context`` makes the tool re-read the item under the vault lock right before the secret is
++resolved (``tools/browser_vault_context.snapshot_refusal``), and ``resolve_*`` check the rules once
++more, so an allow-list removal between the check and the fill still refuses.
++"""
++
++from __future__ import annotations
++
++from contextlib import contextmanager
++from typing import Optional
++
++from agent.vault_backends.base import LoginBackend
++from agent.vault_store import VaultError, VaultItemMeta
++
++
++class AgentsLoginBackend(LoginBackend):
++    name = "agents"
++    display_name = "Agents' vault"
++    prefix = "agent_"
++
++    def _usable(self, rec_meta: VaultItemMeta) -> Optional[VaultItemMeta]:
++        """The agent-facing copy of a stored item (handle ``agent_…``), or None when a rule refuses it."""
++        from agent import vault_agents as va
++
++        if rec_meta.kind != "login":
++            return None
++        origin = va.usable_origin(rec_meta.origin, rec_meta.label, va.load_policy())
++        if origin is None:
++            return None
++        return VaultItemMeta(id=va.to_handle(rec_meta.id), kind="login", label=rec_meta.label, origin=origin,
++                             created_at=rec_meta.created_at, identifier_type=rec_meta.identifier_type,
++                             identifier=rec_meta.identifier, has_otp=rec_meta.has_otp)
++
++    def list_items(self) -> list[VaultItemMeta]:
++        from agent import vault_agents as va
++
++        if not va.profile_allowed() or not va.agent_vault_dir().exists():
++            return []
++        items = (self._usable(m) for m in va.get_agent_vault_store().list_items())
++        return [m for m in items if m is not None]
++
++    def get_meta(self, handle: str) -> Optional[VaultItemMeta]:
++        from agent import vault_agents as va
++
++        if not self.owns(handle) or not va.profile_allowed() or not va.agent_vault_dir().exists():
++            return None
++        meta = va.get_agent_vault_store().get_meta(va.to_store_id(handle))
++        return self._usable(meta) if meta is not None else None
++
++    def _secret(self, handle: str, what: str) -> dict:
++        from agent import vault_agents as va
++
++        meta = self.get_meta(handle)
++        if meta is None:
++            va.audit("refused", handle=handle, profile=va.current_profile(), ok=False,
++                     reason="profile, allow-list or deny-list")
++            raise VaultError("This login is not available to this agent (agents' vault rules).")
++        va.audit(what, site=meta.origin, handle=handle, profile=va.current_profile(), ok=True)
++        return va.get_agent_vault_store().resolve_secret(va.to_store_id(handle))
++
++    def resolve_password(self, handle: str) -> str:
++        return str(self._secret(handle, "password_released").get("password") or "")
++
++    def resolve_otp(self, handle: str) -> Optional[str]:
++        from agent.vault_store import totp_now
++
++        seed = str(self._secret(handle, "code_minted").get("otp_secret") or "")
++        return totp_now(seed) if seed else None
++
++    def resolve_secret(self, handle: str) -> dict[str, str]:
++        raise VaultError("The agents' vault holds logins only.")
++
++    @contextmanager
++    def fill_context(self):
++        # Its own context (even an empty one) makes browser_vault re-read the item right before the
++        # secret is resolved, so the rules are applied again at the moment of the fill.
++        yield
+--- /dev/null
++++ b/hermes_cli/vault_agents_cli.py
+@@ -0,0 +1,193 @@
++"""``hermes vault agents`` — the agents' login vault (local patch, Peter 2026-11-09).
++
++Shop logins Jarvis (orchestrator) and Kylie (assistant) may use, kept apart from every profile's own
++vault and from Peter's own password stores (``agent/vault_agents.py``).
++
++- ``hermes vault agents add [SITE]``    Peter, at the Mac: approve one shop site and save its login.
++                                         The password and the optional authenticator key are typed
++                                         into hidden prompts; they never reach a chat, log or transcript.
++- ``hermes vault agents check SITE``    is SITE allowed, refused (bank, broker, tax, wallet...) or new?
++- ``hermes vault agents list``          approved sites and saved logins (never a password)
++- ``hermes vault agents rm SITE``       take a site off the list and delete its login
++- ``hermes vault agents refuse NAME``   add a name or domain to the refuse-list (can only tighten)
++- ``hermes vault agents audit``         who added, removed or used which site, and when (never a value)
++- ``hermes vault agents key``           where the key is kept (macOS Keychain)
++
++``add`` and ``rm`` need a real terminal (a person typing); an agent's command runner has none.
++"""
++
++from __future__ import annotations
++
++import getpass
++import sys
++
++
++def _console():
++    from rich.console import Console
++
++    return Console()
++
++
++def _need_terminal(c, what: str) -> bool:
++    if sys.stdin.isatty() and sys.stdout.isatty():
++        return True
++    c.print(f"[red]`hermes vault agents {what}` must be run by a person in a Terminal window[/] "
++            "(it reads the password from a hidden prompt). Nothing was changed.")
++    return False
++
++
++def _origin_from(text: str) -> str:
++    from agent.vault_store import normalize_origin
++
++    text = (text or "").strip()
++    if text and "://" not in text:
++        text = "https://" + text
++    return normalize_origin(text)
++
++
++def _cmd_check(args) -> None:
++    from agent import vault_agents as va
++
++    c = _console()
++    origin = _origin_from(args.site)
++    policy = va.load_policy()
++    problem = va.site_problem(origin, "", tuple(policy["extra_denied"]))
++    if problem:
++        c.print(f"{origin}: [red]{problem}[/]. It can never be added to the agents' vault.")
++    elif origin in policy["allowed_sites"]:
++        c.print(f"{origin}: [green]approved[/] (on Peter's list).")
++    else:
++        c.print(f"{origin}: [yellow]allowed but not added yet[/]. Peter adds it with: hermes vault agents add {origin}")
++
++
++def _cmd_add(args) -> None:
++    from agent import vault_agents as va
++    from agent.vault_store import VaultError
++
++    c = _console()
++    if not _need_terminal(c, "add"):
++        return
++    c.print("[bold]Add a shop login for Jarvis and Kylie[/] (shops only; the password is hidden and never shown "
++            "to any agent)")
++    site = args.site or ""
++    while not site:
++        site = input("Login page address (e.g. https://shopee.tw): ").strip()
++    origin = _origin_from(site)
++    problem = va.site_problem(origin, "", tuple(va.load_policy()["extra_denied"]))
++    if problem:
++        va.audit("add", site=origin, by="terminal", ok=False, reason=problem)
++        c.print(f"[red]{origin} {problem}.[/] Nothing was saved.")
++        return
++    c.print(f"Site: [bold]{origin}[/] (only this exact address; e.g. m. and www. are different sites)")
++    label = input(f"Name for it [{origin.split('://', 1)[1]}]: ").strip() or origin.split("://", 1)[1]
++    identifier = ""
++    while not identifier:
++        identifier = input("Login name (email, phone or username; the agents can see this): ").strip()
++    password = ""
++    while not password:
++        password = getpass.getpass("Password (hidden): ")
++    otp_secret = getpass.getpass("Authenticator setup key (hidden, optional; press Enter to skip): ")
++    try:
++        meta = va.add_site_login(origin, label, identifier, password, otp_secret)
++    except VaultError as exc:
++        c.print(f"[red]Not saved:[/] {exc}")
++        return
++    finally:
++        password = otp_secret = ""
++    c.print(f"[green]Saved.[/] Jarvis and Kylie can now sign in to {origin} "
++            f"({'codes are generated automatically' if meta.has_otp else 'a texted code is asked of Peter'}). "
++            f"handle={va.to_handle(meta.id)}")
++
++
++def _cmd_list(args) -> None:
++    from agent import vault_agents as va
++
++    c = _console()
++    policy = va.load_policy()
++    if policy.get("broken"):
++        c.print("[red]policy.json is unreadable: no site is usable until it is fixed or re-added.[/]")
++    metas = va.get_agent_vault_store().list_items() if va.agent_vault_dir().exists() else []
++    if not policy["allowed_sites"] and not metas:
++        c.print("[dim]The agents' vault is empty. Add a shop with `hermes vault agents add`.[/]")
++        return
++    from rich.table import Table
++
++    table = Table(title="Agents' vault (Jarvis + Kylie)")
++    for col in ("Site", "Name", "Login name", "2FA", "Usable", "Handle"):
++        table.add_column(col)
++    listed = set()
++    for meta in metas:
++        usable = va.usable_origin(meta.origin, meta.label, policy) is not None
++        table.add_row(meta.origin or "-", meta.label, meta.identifier or "-", "key saved" if meta.has_otp else "ask Peter",
++                      "[green]yes[/]" if usable else "[red]no[/]", va.to_handle(meta.id))
++        listed.add(meta.origin)
++    for origin in policy["allowed_sites"]:
++        if origin not in listed:
++            table.add_row(origin, "-", "-", "-", "[yellow]no login saved[/]", "-")
++    c.print(table)
++    c.print("[dim]Passwords and authenticator keys are never shown.[/]")
++
++
++def _cmd_rm(args) -> None:
++    from agent import vault_agents as va
++
++    c = _console()
++    if not _need_terminal(c, "rm"):
++        return
++    origin = _origin_from(args.site)
++    removed = va.remove_site(origin)
++    c.print(f"[green]{origin} removed[/] from the agents' list ({removed} saved login(s) deleted).")
++
++
++def _cmd_refuse(args) -> None:
++    from agent import vault_agents as va
++
++    va.add_refused_name(args.name)
++    _console().print(f"[green]{args.name.strip().lower()} added to the refuse-list.[/] Matching sites can never be used.")
++
++
++def _cmd_audit(args) -> None:
++    from agent import vault_agents as va
++
++    c = _console()
++    rows = va.read_audit(limit=args.n)
++    if not rows:
++        c.print("[dim]No entries yet.[/]")
++        return
++    for row in rows:
++        extra = " ".join(f"{k}={row[k]}" for k in ("site", "handle", "profile", "by", "ok", "reason") if k in row)
++        c.print(f"{row.get('ts', '?')}  {row.get('action', '?'):<18} {extra}")
++
++
++def _cmd_key(args) -> None:
++    from agent import vault_agents as va
++    from agent.vault_agents_keychain import MacKeychain
++
++    c = _console()
++    kc = MacKeychain(va.agent_vault_dir())
++    c.print(f"Agents' vault: {va.agent_vault_dir()}")
++    c.print(f"Key: {kc.describe()} (created with the first saved login; never written to a file)")
++
++
++def register_agents_cli(subs) -> None:
++    """Attach ``hermes vault agents ...`` to the ``hermes vault`` parser tree."""
++    p = subs.add_parser("agents", help="The agents' login vault: shop logins only Jarvis and Kylie can use")
++    p.set_defaults(_vault_handler=_cmd_list)
++    a = p.add_subparsers(dest="vault_agents_action")
++    p_add = a.add_parser("add", help="Approve a shop site and save its login (Peter, in a Terminal)")
++    p_add.add_argument("site", nargs="?", default="", help="Login page address, e.g. https://shopee.tw")
++    p_add.set_defaults(_vault_handler=_cmd_add)
++    p_check = a.add_parser("check", help="Is a site allowed, refused or not added yet? (no secrets)")
++    p_check.add_argument("site")
++    p_check.set_defaults(_vault_handler=_cmd_check)
++    a.add_parser("list", help="Approved sites and saved logins (never a password)").set_defaults(_vault_handler=_cmd_list)
++    p_rm = a.add_parser("rm", help="Take a site off the list and delete its login (Peter, in a Terminal)")
++    p_rm.add_argument("site")
++    p_rm.set_defaults(_vault_handler=_cmd_rm)
++    p_ref = a.add_parser("refuse", help="Add a name or domain to the refuse-list")
++    p_ref.add_argument("name")
++    p_ref.set_defaults(_vault_handler=_cmd_refuse)
++    p_aud = a.add_parser("audit", help="Who added, removed or used which site (never a value)")
++    p_aud.add_argument("-n", type=int, default=50, help="How many recent entries (default 50)")
++    p_aud.set_defaults(_vault_handler=_cmd_audit)
++    a.add_parser("key", help="Where the agents' vault key is kept").set_defaults(_vault_handler=_cmd_key)
+--- /dev/null
++++ b/gateway/session_vault_dm_code.py
+@@ -0,0 +1,170 @@
++"""One-time sign-in codes typed into Peter's PRIVATE Telegram chat with Jarvis or Kylie (local patch, Peter
++2026-11-09, agents' vault).
++
++momo and Shopee text a code to Peter's phone; the masked code box exists only in the Desktop app and the
++terminal. Telegram cannot mask what Peter types, so this path keeps the code out of everything Hermes
++stores instead:
++
++- offered only in a Telegram DM (``chat_type == "dm"``) of an agents'-vault profile (orchestrator, assistant),
++  never in a group, the Team room or any other platform, and only for a site on Peter's agents' list;
++- the reply is taken by the gateway BEFORE the message is admitted as a turn
++  (``take_code_reply`` from ``gateway/run_inbound._hm_pending_reply_intercepts``), so it never becomes a
++  user message, never reaches the model, the transcript (state.db), the durable queue or a log line;
++- the gateway then deletes Peter's message from the Telegram chat (bots may delete incoming messages in a
++  private chat), and ``browser_vault`` writes the code straight into the page over the browser socket;
++- a reply that is not code-shaped cancels the request and is handled as a normal message.
++
++What it cannot do: the code is visible on Peter's screen and on Telegram's servers until the delete lands
++(seconds); if the delete fails, it stays in the chat. Codes expire in minutes, which is why Peter accepted this.
++"""
++
++from __future__ import annotations
++
++import contextlib
++import logging
++import re
++import threading
++import time
++from dataclasses import dataclass, field
++from typing import Optional
++
++logger = logging.getLogger(__name__)
++
++CODE_TIMEOUT_S = 180
++_MAX_REPLY_LEN = 40
++# The whole reply is the code (spaces/dashes allowed: "123 456"), or one short word around it ("驗證碼 123456").
++_BARE = re.compile(r"^\d{4,8}$")
++_WORDED = re.compile(r"^\D{0,12}?(\d{4,8})\D{0,4}$")
++
++CODE = "code"
++CANCELLED = "cancelled"
++
++
++@dataclass
++class _Request:
++    site: str
++    event: threading.Event = field(default_factory=threading.Event)
++    code: str = field(default="", repr=False)
++
++
++_lock = threading.Lock()
++_pending: dict[str, _Request] = {}
++
++
++def dm_code_turn(turn) -> bool:
++    """Is this turn Peter's private Telegram chat with Jarvis or Kylie?"""
++    from agent.vault_agents import profile_allowed
++    from gateway.config import Platform
++
++    source = getattr(getattr(turn, "_ctx", None), "source", None)
++    return (getattr(source, "platform", None) == Platform.TELEGRAM
++            and str(getattr(source, "chat_type", "") or "").lower() == "dm"
++            and profile_allowed())
++
++
++def _site_on_agents_list(site: str) -> bool:
++    from agent.vault_agents import load_policy
++
++    return any(origin.split("://", 1)[-1] == site for origin in load_policy()["allowed_sites"])
++
++
++def _extract(text: str) -> Optional[str]:
++    text = (text or "").strip()
++    if not text or len(text) > _MAX_REPLY_LEN:
++        return None
++    joined = re.sub(r"[\s\-]", "", text)
++    if _BARE.match(joined):
++        return joined
++    match = _WORDED.match(text)
++    return match.group(1) if match else None
++
++
++def take_code_reply(session_key: str, text: Optional[str]) -> Optional[str]:
++    """Gateway side, for every inbound message before admission. ``CODE``: the message WAS the code (the
++    caller deletes it and returns no reply); ``CANCELLED``: a request was waiting but this is not a code
++    (the request ends, the message continues as a normal one); None: nothing was waiting (or no text yet)."""
++    if not session_key:
++        return None
++    with _lock:
++        req = _pending.get(session_key)
++        if req is None or req.event.is_set() or not (text or "").strip():
++            return None
++        code = _extract(text or "")
++        _pending.pop(session_key, None)
++        if code:
++            req.code = code
++        req.event.set()
++    logger.info("vault code request for %s answered in the private chat (%s)", req.site, CODE if code else CANCELLED)
++    return CODE if code else CANCELLED
++
++
++async def intercept(runner, event, source, session_key) -> Optional[str]:
++    """``_hm_pending_reply_intercepts`` hook: consume a code reply (reply "" = send nothing), else None."""
++    if take_code_reply(session_key, getattr(event, "text", None)) != CODE:
++        return None
++    adapter = runner._delivery_adapter_for(source)
++    message_id = getattr(event, "message_id", None)
++    deleted = False
++    if adapter is not None and message_id:
++        with contextlib.suppress(Exception):
++            deleted = bool(await adapter.delete_message(source.chat_id, str(message_id)))
++    if not deleted:
++        logger.warning("vault code: could not delete the code message from the private chat")
++    return ""
++
++
++def _ask(turn, agent, session_key: str):
++    ctx = turn._ctx
++
++    def code_prompt(site: str, hint: str) -> str:
++        if not _site_on_agents_list(site) or ctx._status_adapter is None:
++            return ""
++        req = _Request(site)
++        with _lock:
++            old = _pending.pop(session_key, None)
++            if old is not None:
++                old.event.set()
++            _pending[session_key] = req
++        text = (f"🔐 {site} is asking for the one-time code it sent you. Reply here with just the code. "
++                "I type it into the page, delete your message and keep no copy. Any other reply cancels.")
++        turn._schedule(ctx._status_adapter.send(chat_id=ctx._status_chat_id, content=text,
++                                                metadata=ctx._status_thread_metadata),
++                       "vault code prompt failed to send")
++        deadline = time.monotonic() + CODE_TIMEOUT_S
++        try:
++            from tools.environments.base import touch_activity_if_due
++        except Exception:  # pragma: no cover - optional, as in tools/clarify_gateway.py
++            touch_activity_if_due = None
++        activity = {"last_touch": time.monotonic(), "start": time.monotonic()}
++        try:
++            while not req.event.wait(1.0):
++                if time.monotonic() > deadline or getattr(agent, "_interrupt_requested", False):
++                    break
++                if touch_activity_if_due is not None:
++                    touch_activity_if_due(activity, "waiting for the one-time code in the private chat")
++        finally:
++            with _lock:
++                if _pending.get(session_key) is req:
++                    _pending.pop(session_key, None)
++        code, req.code = req.code, ""
++        return code
++
++    return code_prompt
++
++
++@contextlib.contextmanager
++def dm_code_scope(turn, agent):
++    """Install ONLY the one-time-code prompt for a private Telegram turn of Jarvis or Kylie; restore after.
++    Saving a login and unlocking a password manager stay unavailable there (no masked box)."""
++    session_key = str(getattr(getattr(turn, "_ctx", None), "session_key", "") or "")
++    if not session_key or not dm_code_turn(turn):
++        yield
++        return
++    from agent.vault_backends import unlock
++
++    previous = unlock.get_code_prompt_callback()
++    unlock.set_code_prompt_callback(_ask(turn, agent, session_key))
++    try:
++        yield
++    finally:
++        unlock.set_code_prompt_callback(previous)
+--- /dev/null
++++ b/tests/agent/test_vault_agents.py
+@@ -0,0 +1,239 @@
++"""The agents' login vault (local patch, Peter 2026-11-09): shop logins only Jarvis (orchestrator) and Kylie
++(assistant) may use, a built-in refuse-list (banks, brokers, tax, payments, wallets, crypto), an exact-origin
++allow-list Peter approves one site at a time, a key that lives only in the macOS Keychain, and an audit log
++without values. The keychain is an in-memory stand-in here: no test touches the real one."""
++from __future__ import annotations
++
++import json
++import subprocess
++from pathlib import Path
++from types import SimpleNamespace
++
++import pytest
++
++_PW = "fake-pass-Q7w"            # dummy values only
++_SEED = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"  # RFC 6238 test key ("12345678901234567890")
++
++
++@pytest.fixture
++def agents(tmp_path, monkeypatch):
++    root = tmp_path / ".hermes"
++    for name in ("orchestrator", "assistant", "builder", "tax_angel_esther", "wanna-buffet"):
++        (root / "profiles" / name).mkdir(parents=True)
++    (root / "config.yaml").write_text("{}\n")
++    keychain: dict[str, bytes] = {}
++
++    class FakeKeychain:
++        def __init__(self, base):
++            self.base = base
++
++        def load(self):
++            return keychain.get(str(self.base))
++
++        def store(self, key):
++            keychain[str(self.base)] = key
++
++    import agent.vault_agents as va
++    monkeypatch.setattr(va, "_keychain_for", FakeKeychain)
++
++    def use(profile):
++        monkeypatch.setenv("HERMES_HOME", str(root / "profiles" / profile))
++
++    use("assistant")
++    return SimpleNamespace(root=root, vault=root / "agent-vault", use=use, keychain=keychain, va=va)
++
++
++def _add_momo(agents, origin="https://www.momoshop.com.tw", otp=""):
++    return agents.va.add_site_login(origin, "momo", "0912000000", _PW, otp)
++
++
++def _all_bytes(folder: Path) -> bytes:
++    return b"".join(p.read_bytes() for p in folder.rglob("*") if p.is_file())
++
++
++# ── refuse-list ──────────────────────────────────────────────────────────────────────────────────
++
++@pytest.mark.parametrize("origin", [
++    "https://www.ctbcbank.com", "https://ebank.taishinbank.com.tw", "https://www.esunbank.com",
++    "https://anything.examplebank.com", "https://www.sinotrade.com.tw", "https://www.yuanta.com.tw",
++    "https://www.interactivebrokers.com", "https://app.alpaca.markets", "https://efile.examplesecurities.com",
++    "https://etax.nat.gov.tw", "https://www.irs.gov", "https://portal.city.gov.tw", "https://www.paypal.com",
++    "https://www.jkopay.com", "https://pay.line.me", "https://www.binance.com", "https://max.maicoin.com",
++    "https://wallet.example.com", "https://appleid.apple.com",
++    "https://xn--ctbcbnk-4fg.com", "https://ctbcb\u0430nk.com",  # punycode and a Cyrillic look-alike
++])
++def test_banks_brokers_tax_payments_wallets_and_lookalikes_are_refused(agents, origin):
++    assert agents.va.denied_reason(origin) is not None
++    assert agents.va.denied_host_reason(origin) is not None
++
++
++@pytest.mark.parametrize("origin", [
++    "https://www.momoshop.com.tw", "https://m.momoshop.com.tw", "https://account.momoshop.com.tw",
++    "https://shopee.tw", "https://24h.pchome.com.tw", "https://www.payeasy.com.tw", "https://www.books.com.tw",
++])
++def test_shops_are_not_refused(agents, origin):
++    assert agents.va.site_problem(origin) is None
++
++
++@pytest.mark.parametrize("label", ["台新銀行", "LINE Pay", "元大證券", "國稅局", "My crypto wallet"])
++def test_a_refused_word_in_the_name_refuses_too(agents, label):
++    assert agents.va.denied_reason("https://example.com", label) is not None
++
++
++def test_plain_http_is_refused_except_on_this_machine(agents):
++    assert "https" in agents.va.site_problem("http://shop.example.com")
++    assert agents.va.site_problem("http://127.0.0.1:8765") is None
++
++
++def test_a_refused_site_never_reaches_the_store(agents):
++    with pytest.raises(agents.va.VaultError):
++        agents.va.add_site_login("https://www.esunbank.com.tw", "E.SUN", "me", _PW)
++    assert not (agents.vault / "vault.json.enc").exists()
++    assert agents.va.load_policy()["allowed_sites"] == []
++    [entry] = agents.va.read_audit()
++    assert entry["action"] == "add" and entry["ok"] is False
++
++
++# ── store, key, policy, audit ────────────────────────────────────────────────────────────────────
++
++def test_add_saves_the_login_approves_the_site_and_keeps_no_key_or_value_in_the_folder(agents):
++    meta = _add_momo(agents, otp=_SEED)
++    assert meta.kind == "login" and meta.has_otp and meta.identifier == "0912000000"
++    assert agents.va.load_policy()["allowed_sites"] == ["https://www.momoshop.com.tw"]
++    assert not (agents.vault / "vault.key").exists() and not (agents.vault / "vault.keyref").exists()
++    assert list(agents.keychain) == [str(agents.vault)]  # the key went to the (fake) keychain only
++    blob = _all_bytes(agents.vault)
++    assert _PW.encode() not in blob and _SEED.encode() not in blob
++    assert all(_PW not in json.dumps(e) for e in agents.va.read_audit())
++    assert oct((agents.vault / "vault.json.enc").stat().st_mode & 0o777) == "0o600"
++
++
++def test_a_missing_key_refuses_and_leaves_the_saved_logins_alone(agents):
++    _add_momo(agents)
++    before = (agents.vault / "vault.json.enc").read_bytes()
++    agents.keychain.clear()
++    with pytest.raises(agents.va.VaultError, match="Keychain"):
++        agents.va.get_agent_vault_store().list_items()
++    assert (agents.vault / "vault.json.enc").read_bytes() == before
++    assert agents.keychain == {}  # no new key minted over existing ciphertext
++
++
++def test_only_logins_can_be_used(agents):
++    store = agents.va.get_agent_vault_store()
++    _add_momo(agents)
++    store.add_item("address", "home", {"address_line1": "1 Test Way", "city": "T", "postal_code": "1",
++                                       "country": "TW"}, origin="https://www.momoshop.com.tw")
++    from agent.vault_backends.agents import AgentsLoginBackend
++    assert [m.kind for m in AgentsLoginBackend().list_items()] == ["login"]
++
++
++# ── who may use it ───────────────────────────────────────────────────────────────────────────────
++
++@pytest.mark.parametrize("profile", ["orchestrator", "assistant"])
++def test_jarvis_and_kylie_see_and_use_the_login(agents, profile):
++    from agent.vault_backends import backend_for_handle, enabled_backends
++    handle = agents.va.to_handle(_add_momo(agents).id)
++    agents.use(profile)
++    assert "agents" in [b.name for b in enabled_backends()]
++    backend = backend_for_handle(handle)
++    [item] = backend.list_items()
++    assert item.id == handle and item.origin == "https://www.momoshop.com.tw"
++    assert backend.resolve_password(handle) == _PW
++    released = [e for e in agents.va.read_audit() if e["action"] == "password_released"]
++    assert released and released[-1]["profile"] == profile and released[-1]["site"] == item.origin
++
++
++@pytest.mark.parametrize("profile", ["builder", "tax_angel_esther", "wanna-buffet"])
++def test_every_other_profile_gets_nothing(agents, profile):
++    from agent.vault_backends import backend_for_handle, enabled_backends
++    from agent.vault_backends.agents import AgentsLoginBackend
++    handle = agents.va.to_handle(_add_momo(agents).id)
++    agents.use(profile)
++    assert "agents" not in [b.name for b in enabled_backends()]
++    assert backend_for_handle(handle) is None
++    backend = AgentsLoginBackend()  # even called directly
++    assert backend.list_items() == [] and backend.get_meta(handle) is None
++    with pytest.raises(agents.va.VaultError):
++        backend.resolve_password(handle)
++
++
++# ── allow-list ───────────────────────────────────────────────────────────────────────────────────
++
++def test_the_allow_list_is_exact_origin(agents):
++    from agent.vault_backends.agents import AgentsLoginBackend
++    handle = agents.va.to_handle(_add_momo(agents).id)
++    policy = agents.va.load_policy()
++    policy["allowed_sites"] = ["https://m.momoshop.com.tw"]  # m. is not www.
++    agents.va.save_policy(policy)
++    assert AgentsLoginBackend().get_meta(handle) is None and AgentsLoginBackend().list_items() == []
++
++
++def test_removing_a_site_deletes_its_login_and_refuses_it(agents):
++    from agent.vault_backends.agents import AgentsLoginBackend
++    handle = agents.va.to_handle(_add_momo(agents).id)
++    assert agents.va.remove_site("https://www.momoshop.com.tw") == 1
++    assert AgentsLoginBackend().get_meta(handle) is None
++    assert agents.va.load_policy()["allowed_sites"] == []
++
++
++def test_a_bank_forced_into_policy_json_by_hand_is_still_refused(agents):
++    """Editing policy.json cannot unlock a refused site: the refuse-list is checked at every use."""
++    from agent.vault_backends.agents import AgentsLoginBackend
++    store = agents.va.get_agent_vault_store()
++    meta = store.add_item("login", "E.SUN", {"identifier_type": "username", "identifier": "me", "password": _PW},
++                          origin="https://www.esunbank.com.tw")
++    agents.vault.joinpath("policy.json").write_text(json.dumps({"allowed_sites": ["https://www.esunbank.com.tw"]}))
++    handle = agents.va.to_handle(meta.id)
++    assert AgentsLoginBackend().list_items() == [] and AgentsLoginBackend().get_meta(handle) is None
++    with pytest.raises(agents.va.VaultError):
++        AgentsLoginBackend().resolve_password(handle)
++
++
++def test_peters_extra_refused_name_switches_an_approved_site_off(agents):
++    from agent.vault_backends.agents import AgentsLoginBackend
++    handle = agents.va.to_handle(_add_momo(agents).id)
++    agents.va.add_refused_name("momoshop")
++    assert AgentsLoginBackend().get_meta(handle) is None
++
++
++def test_a_broken_policy_file_allows_nothing(agents):
++    from agent.vault_backends.agents import AgentsLoginBackend
++    _add_momo(agents)
++    agents.vault.joinpath("policy.json").write_text("{not json")
++    assert AgentsLoginBackend().list_items() == []
++
++
++# ── authenticator codes ──────────────────────────────────────────────────────────────────────────
++
++def test_codes_are_minted_without_the_key_leaving_the_store(agents, monkeypatch):
++    from agent.vault_backends.agents import AgentsLoginBackend
++    handle = agents.va.to_handle(_add_momo(agents, otp=_SEED).id)
++    monkeypatch.setattr("time.time", lambda: 59)
++    assert AgentsLoginBackend().resolve_otp(handle) == "287082"  # RFC 6238 vector, 6 digits
++    assert _SEED not in json.dumps(agents.va.read_audit())
++
++
++# ── the real keychain wrapper (subprocess stand-in) ──────────────────────────────────────────────
++
++def test_the_key_goes_to_the_keychain_through_stdin_never_argv(tmp_path, monkeypatch):
++    from agent import vault_agents_keychain as kc
++    calls, stored = [], {}
++
++    def fake_run(argv, input=None, **kw):
++        calls.append((list(argv), input))
++        if argv[1] == "-i":
++            stored["key"] = input.split(" -w ", 1)[1].strip()
++            return subprocess.CompletedProcess(argv, 0, "", "")
++        if argv[1] == "find-generic-password":
++            return subprocess.CompletedProcess(argv, 0 if stored else 44, stored.get("key", "") + "\n", "")
++        return subprocess.CompletedProcess(argv, 0, "", "")
++
++    monkeypatch.setattr(kc.subprocess, "run", fake_run)
++    key = b"A" * 43 + b"="
++    chain = kc.MacKeychain(tmp_path)
++    assert chain.load() is None
++    chain.store(key)
++    assert chain.load() == key
++    assert all(key.decode() not in " ".join(argv) for argv, _ in calls)
++    assert any(argv == [kc.SECURITY, "-i"] and key.decode() in (stdin or "") for argv, stdin in calls)
++    assert kc.MacKeychain(tmp_path / "other").account != chain.account
+--- /dev/null
++++ b/tests/tools/test_browser_vault_agents.py
+@@ -0,0 +1,175 @@
++"""browser_vault with the agents' login vault (local patch, Peter 2026-11-09), against a stand-in page.
++
++- Jarvis/Kylie fill a shop login from the agents' vault; the password never appears in the tool result.
++- Every profile, every vault: bank, broker, tax, payment, wallet and crypto pages are refused before
++  anything is asked, resolved or written (fill, one-time code, save_login).
++- Taking a site off Peter's list between the pre-check and the write still refuses.
++- A one-time code can be asked where only the code prompt exists (Jarvis's/Kylie's private Telegram chat).
++- ``vault.browser_vault: false`` takes the tool away from a profile (Esther, Wanna Buffet).
++"""
++from __future__ import annotations
++
++import json
++from types import SimpleNamespace
++from unittest.mock import patch
++
++import pytest
++
++from agent.vault_store import VaultStore, normalize_origin
++
++_PW = "fake-pass-Z9k"  # dummy
++_LOGIN_CONTROLS = [
++    {"autocomplete": "username", "formIndex": 0, "index": 0, "label": "", "name": "user", "type": "text"},
++    {"autocomplete": "current-password", "formIndex": 0, "index": 1, "label": "", "name": "pw", "type": "password"},
++]
++_OTP_CONTROLS = [{"autocomplete": "one-time-code", "formIndex": 0, "index": 0, "label": "Code", "name": "otp",
++                  "type": "text"}]
++SHOP = "https://www.momoshop.com.tw"
++BANK = "https://ebank.taishinbank.com.tw"
++
++
++class _FakePage:
++    """The supervisor's view of one tab; records every secret-bearing write. ``on_focus`` runs on focus."""
++
++    def __init__(self, href, controls, on_focus=None):
++        self.href, self.controls, self.writes, self.on_focus = href, controls, [], on_focus
++
++    def focus_page(self, origin, accept=None):
++        if self.on_focus:
++            self.on_focus()
++        return {"ok": bool(origin) and normalize_origin(self.href) == origin, "url": self.href}
++
++    def evaluate_runtime(self, expression):
++        if expression.strip() == "window.location.href":
++            return {"ok": True, "result": self.href}
++        if "expectedOrigin" in expression:
++            self.writes.append(expression)
++            return {"ok": True, "result": json.dumps({"filled": 1})}
++        if "querySelector" in expression and "password" in expression:  # save_login's password-field probe
++            return {"ok": True, "result": True}
++        return {"ok": True, "result": json.dumps(self.controls)}
++
++
++@pytest.fixture
++def agents(tmp_path, monkeypatch):
++    root = tmp_path / ".hermes"
++    for name in ("assistant", "builder", "wanna-buffet"):
++        (root / "profiles" / name).mkdir(parents=True)
++    (root / "config.yaml").write_text("{}\n")
++    keychain = {}
++
++    class FakeKeychain:
++        def __init__(self, base):
++            self.base = str(base)
++
++        def load(self):
++            return keychain.get(self.base)
++
++        def store(self, key):
++            keychain[self.base] = key
++
++    import agent.vault_agents as va
++    from agent import redact
++    from agent.vault_backends import unlock
++    monkeypatch.setattr(va, "_keychain_for", FakeKeychain)
++    monkeypatch.setenv("HERMES_HOME", str(root / "profiles" / "assistant"))
++    monkeypatch.setattr("tools.approval_context._no_user_can_answer", lambda: False)
++    yield SimpleNamespace(root=root, va=va)
++    unlock.set_code_prompt_callback(None)
++    unlock.set_save_login_prompt_callback(None)
++    unlock.set_unlock_prompt_callback(None)
++    redact.clear_vault_redaction_values()
++
++
++def _on_page(page):
++    from tools import browser_vault_tool
++    return patch.object(browser_vault_tool, "_ensure_supervisor", return_value=page)
++
++
++def test_kylie_fills_a_shop_login_from_the_agents_vault_and_never_sees_the_password(agents):
++    from tools import browser_vault_tool
++    meta = agents.va.add_site_login(SHOP, "momo", "0912000000", _PW)
++    handle = agents.va.to_handle(meta.id)
++    listed = json.loads(browser_vault_tool.browser_vault_list())
++    assert [(i["handle"], i["backend"]) for i in listed["items"]] == [(handle, "agents")]
++    page = _FakePage(SHOP + "/login", _LOGIN_CONTROLS)
++    with _on_page(page):
++        raw = browser_vault_tool.browser_vault_fill(handle, task_id="t")
++    out = json.loads(raw)
++    assert out["success"] is True and out["backend"] == "agents" and out["origin"] == SHOP
++    assert _PW not in raw and _PW not in json.dumps(listed)
++    [write] = page.writes
++    assert json.dumps(SHOP) in write  # the in-page write is pinned to the shop's origin
++
++
++def test_taking_the_site_off_the_list_during_the_fill_refuses_before_the_password_is_read(agents):
++    from tools import browser_vault_tool
++    handle = agents.va.to_handle(agents.va.add_site_login(SHOP, "momo", "0912000000", _PW).id)
++    resolved = []
++    from agent.vault_backends.agents import AgentsLoginBackend
++    real = AgentsLoginBackend.resolve_password
++    page = _FakePage(SHOP + "/login", _LOGIN_CONTROLS,
++                     on_focus=lambda: agents.va.save_policy({"allowed_sites": [], "extra_denied": []}))
++    with _on_page(page), patch.object(AgentsLoginBackend, "resolve_password",
++                                      lambda self, h: resolved.append(h) or real(self, h)):
++        out = json.loads(browser_vault_tool.browser_vault_fill(handle, task_id="t"))
++    assert out["success"] is False and out["error_type"] == "origin_mismatch"
++    assert resolved == [] and page.writes == []
++
++
++def test_a_bank_login_in_any_vault_is_refused_before_it_is_read_or_written(agents):
++    from agent.vault_backends.local import LocalLoginBackend
++    from tools import browser_vault_tool
++    store = VaultStore(base_dir=agents.root / "profiles" / "assistant" / "vault")
++    meta = store.add_item("login", "Taishin", {"identifier_type": "username", "identifier": "me", "password": _PW},
++                          origin=BANK)
++    page = _FakePage(BANK + "/login", _LOGIN_CONTROLS)
++    with _on_page(page), patch("agent.vault_store.get_vault_store", return_value=store), \
++            patch.object(LocalLoginBackend, "resolve_password", side_effect=AssertionError("read")):
++        fill = json.loads(browser_vault_tool.browser_vault_fill(meta.id, task_id="t"))
++        code = json.loads(browser_vault_tool.browser_vault_enter_code(meta.id, task_id="t"))
++    assert fill["error_type"] == "site_refused" and code["error_type"] == "site_refused"
++    assert page.writes == []
++
++
++def test_save_login_and_a_typed_code_are_refused_on_a_bank_page_before_peter_is_asked(agents):
++    from agent.vault_backends import unlock
++    from tools import browser_vault_tool
++    asked = []
++    unlock.set_unlock_prompt_callback(lambda *a: "")
++    unlock.set_save_login_prompt_callback(lambda origin, host: asked.append(origin) or {"identifier": "x",
++                                                                                       "password": _PW})
++    unlock.set_code_prompt_callback(lambda site, hint: asked.append(site) or "123456")
++    with _on_page(_FakePage(BANK + "/login", _LOGIN_CONTROLS)):
++        saved = json.loads(browser_vault_tool.browser_vault_save_login(task_id="t"))
++    with _on_page(_FakePage(BANK + "/otp", _OTP_CONTROLS)):
++        code = json.loads(browser_vault_tool.browser_vault_enter_code(task_id="t"))
++    assert saved["error_type"] == "site_refused" and code["error_type"] == "site_refused"
++    assert asked == []
++
++
++def test_a_code_is_asked_where_only_the_code_prompt_exists(agents):
++    """Jarvis's/Kylie's private Telegram chat installs the code prompt alone (no unlock, no save-login)."""
++    from agent.vault_backends import unlock
++    from tools import browser_vault_tool
++    asked = []
++    unlock.set_code_prompt_callback(lambda site, hint: asked.append(site) or "246810")
++    assert unlock.get_unlock_prompt_callback() is None
++    page = _FakePage(SHOP + "/otp", _OTP_CONTROLS)
++    with _on_page(page):
++        raw = browser_vault_tool.browser_vault_enter_code(task_id="t")
++    out = json.loads(raw)
++    assert out["success"] is True and out["source"] == "user" and asked == ["www.momoshop.com.tw"]
++    assert "246810" not in raw and len(page.writes) == 1
++
++
++def test_the_tool_can_be_turned_off_for_a_profile(agents, monkeypatch):
++    from tools import browser_vault_tool
++    (agents.root / "profiles" / "wanna-buffet" / "config.yaml").write_text("vault:\n  browser_vault: false\n")
++    monkeypatch.setenv("HERMES_HOME", str(agents.root / "profiles" / "wanna-buffet"))
++    monkeypatch.setattr("tools.browser_use_cli.browser_exec_available", lambda: True)
++    assert browser_vault_tool._check_vault_available() is False
++    out = json.loads(browser_vault_tool._handle_vault({"action": "list"}, task_id="t"))
++    assert out["success"] is False and out["error_type"] == "vault_off"
++    monkeypatch.setenv("HERMES_HOME", str(agents.root / "profiles" / "builder"))
++    assert browser_vault_tool._check_vault_available() is True
+--- /dev/null
++++ b/tests/agent/test_file_safety_all_profiles.py
+@@ -0,0 +1,56 @@
++"""File tools may not read or write ANY profile's vault/, browser-profile/ or comet-profile/, nor the shared
++agents' vault, whichever profile is active (local patch, Peter 2026-11-09). Before, only the active profile's
++own vault/ was guarded: builder's read_file on Kylie's vault was allowed."""
++from __future__ import annotations
++
++import pytest
++
++
++@pytest.fixture
++def layout(tmp_path, monkeypatch):
++    root = tmp_path / ".hermes"
++    for name in ("builder", "assistant", "orchestrator"):
++        (root / "profiles" / name).mkdir(parents=True)
++    (root / "config.yaml").write_text("{}\n")
++    files = {
++        "kylie_vault": root / "profiles" / "assistant" / "vault" / "vault.json.enc",
++        "jarvis_vault": root / "profiles" / "orchestrator" / "vault" / "vault.key",
++        "kylie_cookies": root / "profiles" / "assistant" / "comet-profile" / "Default" / "Cookies",
++        "kylie_snapshot": root / "profiles" / "assistant" / "browser-profile" / "Login Data",
++        "agents_policy": root / "agent-vault" / "policy.json",
++        "agents_store": root / "agent-vault" / "vault.json.enc",
++    }
++    for path in files.values():
++        path.parent.mkdir(parents=True, exist_ok=True)
++        path.write_text("x")
++    ok = root / "profiles" / "assistant" / "SOUL.md"
++    ok.write_text("hello")
++    import agent.file_safety as fs
++    monkeypatch.setenv("HERMES_HOME", str(root / "profiles" / "builder"))
++    monkeypatch.setattr(fs, "_hermes_root_path", lambda: root)
++    monkeypatch.setattr(fs, "_hermes_home_path", lambda: root / "profiles" / "builder")
++    return files, ok
++
++
++@pytest.mark.parametrize("which", ["kylie_vault", "jarvis_vault", "kylie_cookies", "kylie_snapshot",
++                                   "agents_policy", "agents_store"])
++def test_builder_cannot_read_or_write_another_profiles_credentials(layout, which):
++    from agent.file_safety import get_read_block_error, is_write_denied
++    files, _ = layout
++    assert get_read_block_error(str(files[which])) is not None
++    assert get_read_block_error(str(files[which].parent)) is not None
++    assert is_write_denied(str(files[which]))
++
++
++def test_the_folder_names_are_matched_whatever_their_case(layout):
++    from agent.file_safety import get_read_block_error
++    files, _ = layout
++    shouted = str(files["kylie_vault"]).replace("/vault/", "/VAULT/")
++    assert get_read_block_error(shouted) is not None
++
++
++def test_ordinary_files_of_another_profile_stay_readable(layout):
++    from agent.file_safety import get_read_block_error, is_write_denied
++    _, ok = layout
++    assert get_read_block_error(str(ok)) is None
++    assert not is_write_denied(str(ok))
+--- /dev/null
++++ b/tests/gateway/test_vault_dm_code.py
+@@ -0,0 +1,158 @@
++"""One-time codes typed into Jarvis's or Kylie's PRIVATE Telegram chat (local patch, Peter 2026-11-09).
++
++The code prompt is offered only in a Telegram DM of the orchestrator/assistant profiles and only for a site on
++Peter's agents' list. Peter's reply is consumed by the gateway BEFORE it is admitted as a message (so it never
++reaches the model, the transcript or the queue) and deleted from the chat; any other reply cancels."""
++from __future__ import annotations
++
++import asyncio
++import json
++import threading
++from types import SimpleNamespace
++
++import pytest
++
++from gateway.config import Platform
++from tests.waiting import wait_until
++
++
++class _Adapter:
++    def __init__(self):
++        self.sent, self.deleted = [], []
++
++    async def send(self, chat_id, content, reply_to=None, metadata=None):
++        self.sent.append((chat_id, content))
++        return SimpleNamespace(success=True, message_id="m1")
++
++    async def delete_message(self, chat_id, message_id):
++        self.deleted.append((chat_id, message_id))
++        return True
++
++
++@pytest.fixture
++def dm(tmp_path, monkeypatch):
++    root = tmp_path / ".hermes"
++    for name in ("assistant", "builder"):
++        (root / "profiles" / name).mkdir(parents=True)
++    (root / "config.yaml").write_text("{}\n")
++    (root / "agent-vault").mkdir()
++    (root / "agent-vault" / "policy.json").write_text(json.dumps({"allowed_sites": ["https://shopee.tw"]}))
++    monkeypatch.setenv("HERMES_HOME", str(root / "profiles" / "assistant"))
++    monkeypatch.setattr("gateway.session_vault_dm_code.CODE_TIMEOUT_S", 5)  # a broken guard fails fast, not in 3 min
++    loop = asyncio.new_event_loop()
++    thread = threading.Thread(target=loop.run_forever, daemon=True)
++    thread.start()
++    adapter = _Adapter()
++
++    def turn(platform=Platform.TELEGRAM, chat_type="dm", key="agent:assistant:telegram:dm:42"):
++        ctx = SimpleNamespace(source=SimpleNamespace(platform=platform, chat_type=chat_type), session_key=key,
++                              _status_adapter=adapter, _status_chat_id="42", _status_thread_metadata=None)
++        return SimpleNamespace(_ctx=ctx, _schedule=lambda coro, msg: asyncio.run_coroutine_threadsafe(coro, loop))
++
++    yield SimpleNamespace(root=root, turn=turn, adapter=adapter, loop=loop)
++    loop.call_soon_threadsafe(loop.stop)
++    from agent.vault_backends import unlock
++    unlock.set_code_prompt_callback(None)
++
++
++def _ask_in_thread(turn, site, out):
++    from agent.vault_backends import unlock
++    from gateway.session_vault_dm_code import dm_code_scope
++
++    def run():
++        with dm_code_scope(turn, SimpleNamespace()):
++            out["code"] = unlock.get_code_prompt_callback()(site, "")
++    worker = threading.Thread(target=run)
++    worker.start()
++    return worker
++
++
++def test_peters_code_reaches_the_page_path_and_his_message_is_consumed_and_deleted(dm):
++    from gateway.session_vault_dm_code import intercept
++    out = {}
++    worker = _ask_in_thread(dm.turn(), "shopee.tw", out)
++    wait_until(lambda: dm.adapter.sent, what="code prompt sent")
++    assert "shopee.tw" in dm.adapter.sent[0][1]
++    runner = SimpleNamespace(_delivery_adapter_for=lambda source: dm.adapter)
++    event = SimpleNamespace(text="482 913", message_id="777")
++    reply = asyncio.run_coroutine_threadsafe(
++        intercept(runner, event, SimpleNamespace(chat_id="42"), "agent:assistant:telegram:dm:42"), dm.loop).result(5)
++    worker.join(5)
++    assert reply == "" and out["code"] == "482913"
++    assert dm.adapter.deleted == [("42", "777")]
++    assert all("482" not in text for _, text in dm.adapter.sent)
++
++
++def test_any_other_reply_cancels_and_is_handled_as_a_normal_message(dm):
++    from gateway.session_vault_dm_code import CANCELLED, take_code_reply
++    out = {}
++    worker = _ask_in_thread(dm.turn(), "shopee.tw", out)
++    wait_until(lambda: dm.adapter.sent, what="code prompt sent")
++    assert take_code_reply("agent:assistant:telegram:dm:42", "never mind, I'll do it myself") == CANCELLED
++    worker.join(5)
++    assert out["code"] == ""
++    assert take_code_reply("agent:assistant:telegram:dm:42", "123456") is None  # nothing waits any more
++
++
++@pytest.mark.parametrize("text, code", [("123456", "123456"), ("驗證碼 654321", "654321"), ("12-34-56", "123456"),
++                                        ("buy 2 for 1500 please and thanks a lot", None), ("12", None)])
++def test_what_counts_as_a_code(text, code):
++    from gateway.session_vault_dm_code import _extract
++    assert _extract(text) == code
++
++
++def test_a_site_peter_did_not_approve_is_never_asked_about(dm):
++    out = {}
++    worker = _ask_in_thread(dm.turn(), "www.example-shop.com", out)
++    worker.join(5)
++    assert out["code"] == "" and dm.adapter.sent == []
++
++
++@pytest.mark.parametrize("kwargs", [dict(chat_type="group"), dict(platform=Platform.LOCAL),
++                                    dict(platform=Platform.DISCORD)])
++def test_no_code_prompt_outside_a_private_telegram_chat(dm, kwargs):
++    from agent.vault_backends import unlock
++    from gateway.session_vault_prompt import vault_prompt_scope
++    turn = dm.turn(**kwargs)
++    turn._approval_owner = None  # not a local viewer turn
++    with vault_prompt_scope(turn, SimpleNamespace()):
++        assert unlock.get_code_prompt_callback() is None
++
++
++def test_no_code_prompt_for_other_profiles(dm, monkeypatch):
++    from agent.vault_backends import unlock
++    from gateway.session_vault_dm_code import dm_code_scope
++    monkeypatch.setenv("HERMES_HOME", str(dm.root / "profiles" / "builder"))
++    with dm_code_scope(dm.turn(), SimpleNamespace()):
++        assert unlock.get_code_prompt_callback() is None
++
++
++def test_the_private_chat_gets_the_code_prompt_only(dm):
++    from agent.vault_backends import unlock
++    from gateway.session_vault_prompt import vault_prompt_scope
++    turn = dm.turn()
++    turn._approval_owner = None
++    with vault_prompt_scope(turn, SimpleNamespace()):
++        assert unlock.get_code_prompt_callback() is not None
++        assert unlock.get_unlock_prompt_callback() is None and unlock.get_save_login_prompt_callback() is None
++    assert unlock.get_code_prompt_callback() is None
++
++
++@pytest.mark.asyncio
++async def test_the_gateway_takes_the_code_before_any_other_reply_handler(monkeypatch):
++    """``_hm_pending_reply_intercepts`` runs before admission; the code must be consumed there first."""
++    from gateway import session_vault_dm_code as m
++    from gateway.run_inbound import GatewayInboundMixin
++    seen = []
++    monkeypatch.setattr(m, "take_code_reply", lambda key, text: seen.append(text) or m.CODE)
++
++    class Runner(GatewayInboundMixin):
++        def _delivery_adapter_for(self, source):
++            return None
++
++        def _hm_update_prompt_reply(self, event, key):
++            raise AssertionError("the code reached the /update prompt handler")
++
++    event = SimpleNamespace(text="135790", message_id="1", allow_gateway_control=True)
++    reply = await Runner()._hm_pending_reply_intercepts(event, SimpleNamespace(chat_id="42"), "k")
++    assert reply == "" and seen == ["135790"]
+--- /dev/null
++++ b/tests/hermes_cli/test_vault_agents_cli.py
+@@ -0,0 +1,89 @@
++"""``hermes vault agents`` (local patch, Peter 2026-11-09): Peter's add-a-site routine for the agents' login
++vault, and the vault kept out of ``hermes backup``. Hidden prompts are stood in by monkeypatched input/getpass;
++the keychain by an in-memory stand-in."""
++from __future__ import annotations
++
++import argparse
++from types import SimpleNamespace
++
++import pytest
++
++_PW = "fake-pass-K2m"
++
++
++@pytest.fixture
++def cli(tmp_path, monkeypatch):
++    root = tmp_path / ".hermes"
++    (root / "profiles" / "assistant").mkdir(parents=True)
++    (root / "config.yaml").write_text("{}\n")
++    keychain = {}
++
++    class FakeKeychain:
++        def __init__(self, base):
++            self.base = str(base)
++
++        def load(self):
++            return keychain.get(self.base)
++
++        def store(self, key):
++            keychain[self.base] = key
++
++    import agent.vault_agents as va
++    monkeypatch.setattr(va, "_keychain_for", FakeKeychain)
++    monkeypatch.setenv("HERMES_HOME", str(root))
++    monkeypatch.setenv("COLUMNS", "200")  # rich would fold the table's cells on a narrow test console
++    from hermes_cli.vault import register_cli, vault_command
++    parser = argparse.ArgumentParser()
++    register_cli(parser)
++
++    def run(*argv, tty=True, answers=(), hidden=()):
++        answers, hidden = list(answers), list(hidden)
++        monkeypatch.setattr("sys.stdin", SimpleNamespace(isatty=lambda: tty))
++        monkeypatch.setattr("sys.stdout.isatty", lambda: tty, raising=False)
++        monkeypatch.setattr("builtins.input", lambda prompt="": answers.pop(0))
++        monkeypatch.setattr("getpass.getpass", lambda prompt="": hidden.pop(0))
++        vault_command(parser.parse_args(list(argv)))
++
++    return SimpleNamespace(root=root, va=va, run=run)
++
++
++def test_peter_adds_a_shop_in_one_command_and_the_password_is_never_printed(cli, capsys):
++    cli.run("agents", "add", "https://shopee.tw", answers=["Shopee", "0912000000"], hidden=[_PW, ""])
++    out = capsys.readouterr().out
++    assert "Saved" in out and _PW not in out
++    assert cli.va.load_policy()["allowed_sites"] == ["https://shopee.tw"]
++    cli.run("agents", "list")
++    listed = capsys.readouterr().out
++    assert "shopee.tw" in listed and "0912000000" in listed and _PW not in listed
++
++
++def test_a_bank_is_refused_before_the_password_is_asked(cli, capsys):
++    cli.run("agents", "add", "https://www.cathaybk.com.tw", answers=[], hidden=[])  # nothing would answer
++    assert "refused" in capsys.readouterr().out
++    assert cli.va.load_policy()["allowed_sites"] == []
++
++
++def test_add_and_rm_need_a_person_at_a_terminal(cli, capsys):
++    cli.run("agents", "add", "https://shopee.tw", tty=False)
++    cli.run("agents", "rm", "https://shopee.tw", tty=False)
++    out = capsys.readouterr().out
++    assert out.count("must be run by a person") == 2
++    assert not (cli.root / "agent-vault" / "vault.json.enc").exists()
++
++
++def test_check_says_allowed_refused_or_approved(cli, capsys):
++    cli.run("agents", "check", "m.momoshop.com.tw")
++    cli.run("agents", "check", "https://www.sinotrade.com.tw")
++    out = capsys.readouterr().out
++    assert "not added yet" in out and "refused" in out
++
++
++def test_the_agents_vault_is_left_out_of_hermes_backup(cli):
++    from hermes_cli.backup import _iter_backup_files
++    (cli.root / "agent-vault").mkdir()
++    (cli.root / "agent-vault" / "vault.json.enc").write_text("ciphertext")
++    (cli.root / "memories").mkdir()
++    (cli.root / "memories" / "MEMORY.md").write_text("kept")
++    rels = {str(rel) for _, rel in _iter_backup_files(cli.root, cli.root / "out.zip")}
++    assert "memories/MEMORY.md" in rels
++    assert not any(r.startswith("agent-vault") for r in rels)

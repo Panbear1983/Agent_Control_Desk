@@ -1,0 +1,325 @@
+--- a/hermes_cli/cli_chat_turn_mixin.py
++++ b/hermes_cli/cli_chat_turn_mixin.py
+@@ -286,6 +286,11 @@
+     def _chat_setup_turn_audio(self, turn, message, voice_input):
+         """Arm the full-duplex listener and the streaming-TTS pipeline for this turn (voice mode only)."""
+         from cli import _ACCENT, _RST, _STREAM_PAD, _cprint, datetime
++        try:  # Peter 2026-11-18 (local patch): the Agent Control Desk's voice switch, re-read every turn
++            from hermes_cli.terminal_voice_switch import sync_window
++            sync_window(self)
++        except Exception:
++            logging.debug("terminal voice switch skipped", exc_info=True)
+         if getattr(turn, "mute_notification_reply", False):
+             return
+         # Continuous voice mode: arm the mic NOW (utterance-submit), not at TTS playback —
+--- a/hermes_cli/cli_tui_mixin.py
++++ b/hermes_cli/cli_tui_mixin.py
+@@ -1377,6 +1377,11 @@
+             self._maybe_auto_enable_voice()  # Peter 2026-11-08 (local patch): voice.auto_enable
+         except Exception as e:
+             logger.debug("voice auto-enable skipped: %s", e)
++        try:  # Peter 2026-11-18 (local patch): the Agent Control Desk's voice switch (terminal_voice.json)
++            from hermes_cli.terminal_voice_switch import sync_window
++            sync_window(self, startup=True)
++        except Exception as e:
++            logger.debug("terminal voice switch skipped: %s", e)
+         try:
+             self._maybe_start_wake_word()
+         except Exception as e:
+--- /dev/null
++++ b/hermes_cli/terminal_voice_switch.py
+@@ -0,0 +1,121 @@
++"""Peter 2026-11-18 (local patch, Voice Desk phase C): the Agent Control Desk switches a Hermes terminal
++window's spoken replies on or off while the window stays open.
++
++The desk writes one small file in the profile's own home, so every agent has its own switch:
++
++    <HERMES_HOME>/terminal_voice.json      {"voice": "on"}  or  {"voice": "off"}
++
++Every interactive window looks at it when it starts and again at the start of every turn (one small file
++read), and acts only when the wanted value CHANGED since it last looked:
++
++    off   replies are no longer read aloud in this window. The mic and Ctrl+B are left alone, so Voice
++          Desk's listener can still hand the window spoken words.
++    on    voice mode on (exactly what ``voice.auto_enable`` does at start) and replies read aloud.
++
++No file = the window keeps what it started with (``voice.auto_enable``), so nothing changes by default.
++When the file goes away again (the desk's undo), the window goes back to what it started with. A file
++that cannot be read or holds another value changes nothing. A typed ``/voice off`` / ``/voice tts`` in the
++window still wins until the desk's value changes again. Headless runs (pipes, job-card workers, one-shot
++``-z``) never act: the same real-terminal gate as ``voice.auto_enable``. Every failure is swallowed: this
++can never break a turn.
++"""
++
++from __future__ import annotations
++
++import json
++import logging
++from pathlib import Path
++from typing import Optional
++
++logger = logging.getLogger(__name__)
++
++SWITCH_NAME = "terminal_voice.json"
++ON, OFF = "on", "off"
++ABSENT, BROKEN = "absent", "broken"
++_MAX_BYTES = 4096
++
++
++def switch_path() -> Path:
++    from hermes_constants import get_hermes_home
++    return Path(get_hermes_home()) / SWITCH_NAME
++
++
++def read_switch(path: Path) -> str:
++    """ON / OFF / ABSENT (no file) / BROKEN (unreadable, not JSON, or another value)."""
++    try:
++        if path.stat().st_size > _MAX_BYTES:
++            return BROKEN
++        data = json.loads(path.read_text(encoding="utf-8-sig"))
++    except FileNotFoundError:
++        return ABSENT
++    except (OSError, ValueError):
++        return BROKEN
++    value = data.get("voice") if isinstance(data, dict) else None
++    return value if value in (ON, OFF) else BROKEN
++
++
++def _started_with() -> str:
++    """What a window starts with when the desk has set nothing: ``voice.auto_enable``."""
++    from hermes_cli import cli_voice_mixin
++    from utils import is_truthy_value
++    wanted = cli_voice_mixin._config_section("voice").get("auto_enable", False)
++    return ON if is_truthy_value(wanted, default=False) else OFF
++
++
++def _say(text: str) -> None:
++    try:
++        from cli import _DIM, _RST, _cprint
++        _cprint(f"\n{_DIM}{text}{_RST}")
++    except Exception:
++        pass
++
++
++def _lease(cli, active: bool) -> None:
++    lease = getattr(cli, "_tts_lease_async", None)
++    if callable(lease):
++        lease(active)
++
++
++def _apply(cli, want: str) -> Optional[str]:
++    if want == OFF:
++        if not cli._voice_tts:
++            return OFF
++        with cli._voice_lock:
++            cli._voice_tts = False
++        _lease(cli, False)
++        _say("Voice Desk: spoken replies are off in this window (switched from the desk).")
++        return OFF
++    if not cli._voice_mode:
++        cli._enable_voice_mode()                     # prints why when the Mac cannot do voice
++        if not cli._voice_mode:
++            return None
++    if not cli._voice_tts:
++        with cli._voice_lock:
++            cli._voice_tts = True
++        _lease(cli, True)
++        _say("Voice Desk: spoken replies are on in this window (switched from the desk).")
++    return ON
++
++
++def sync_window(cli, *, startup: bool = False, path: Optional[Path] = None) -> Optional[str]:
++    """Look at the desk's switch once; act only on a change. Returns what was applied (ON / OFF) or None."""
++    try:
++        from hermes_cli import cli_voice_mixin
++        if not cli_voice_mixin._stdin_is_terminal():
++            return None                              # headless runs never switch the speaker
++        if startup or not hasattr(cli, "_terminal_voice_base"):
++            cli._terminal_voice_base = _started_with()
++        state = read_switch(path or switch_path())
++        if state == BROKEN:
++            return None
++        last = getattr(cli, "_terminal_voice_seen", ABSENT)    # first look counts as "no file before"
++        cli._terminal_voice_seen = state
++        if state == last:
++            return None                              # unchanged (or never set): the window keeps what it has
++        want = state if state in (ON, OFF) else cli._terminal_voice_base
++        done = _apply(cli, want)
++        logger.info("voice: desk switch %s -> %s (applied %s)", state, want, done)
++        return done
++    except Exception as exc:                         # noqa: BLE001  never break a turn
++        logger.debug("terminal voice switch skipped: %s", exc)
++        return None
+--- /dev/null
++++ b/tests/hermes_cli/test_terminal_voice_switch.py
+@@ -0,0 +1,170 @@
++"""Peter 2026-11-18 (local patch, Voice Desk phase C): the Agent Control Desk switches a Hermes terminal
++window's spoken replies on or off live through <HERMES_HOME>/terminal_voice.json.
++
++Behaviour contracts with stubs: a temp file, no real audio, no config on disk, no real terminal.
++"""
++
++import json
++import os
++import sys
++import threading
++
++import pytest
++
++sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
++
++from cli import HermesCLI  # noqa: E402
++from hermes_cli import cli_voice_mixin  # noqa: E402
++from hermes_cli import terminal_voice_switch as tvs  # noqa: E402
++
++
++@pytest.fixture(autouse=True)
++def _on_a_terminal(monkeypatch):
++    monkeypatch.setattr(cli_voice_mixin, "_stdin_is_terminal", lambda: True)
++    monkeypatch.setattr(cli_voice_mixin, "_config_section", lambda name: {})
++
++
++class _Window:
++    """Only the voice attributes of a HermesCLI the switch touches."""
++
++    def __init__(self, *, mode=False, tts=False):
++        self._voice_lock = threading.Lock()
++        self._voice_mode = mode
++        self._voice_tts = tts
++        self.leases = []
++        self.enabled = 0
++        self._tts_lease_async = self.leases.append
++        self._enable_voice_mode = self._enable
++
++    def _enable(self):
++        self.enabled += 1
++        self._voice_mode = True
++
++
++def _cli(*, mode=False, tts=False):
++    return _Window(mode=mode, tts=tts)
++
++
++def test_the_stub_matches_the_real_window():
++    import inspect
++    from hermes_cli import cli_init_mixin
++    init = inspect.getsource(cli_init_mixin)
++    for name in ("self._voice_lock", "self._voice_mode", "self._voice_tts"):
++        assert name in init
++    for name in ("_enable_voice_mode", "_tts_lease_async"):
++        assert callable(getattr(HermesCLI, name))
++
++
++def _write(path, value):
++    path.write_text(json.dumps({"voice": value}) + "\n")
++
++
++def test_no_file_changes_nothing(tmp_path):
++    cli = _cli(mode=True, tts=True)
++    for startup in (True, False, False):
++        assert tvs.sync_window(cli, startup=startup, path=tmp_path / "terminal_voice.json") is None
++    assert (cli._voice_mode, cli._voice_tts, cli.enabled, cli.leases) == (True, True, 0, [])
++
++
++def test_off_stops_speech_but_leaves_the_mic(tmp_path):
++    f = tmp_path / "terminal_voice.json"
++    cli = _cli(mode=True, tts=True)
++    tvs.sync_window(cli, startup=True, path=f)
++    _write(f, "off")
++    assert tvs.sync_window(cli, path=f) == "off"
++    assert cli._voice_tts is False and cli._voice_mode is True
++    assert cli.leases == [False]
++
++
++def test_on_turns_voice_mode_and_speech_on(tmp_path):
++    f = tmp_path / "terminal_voice.json"
++    cli = _cli()
++    tvs.sync_window(cli, startup=True, path=f)
++    _write(f, "on")
++    assert tvs.sync_window(cli, path=f) == "on"
++    assert (cli._voice_mode, cli._voice_tts, cli.enabled, cli.leases) == (True, True, 1, [True])
++
++
++def test_same_value_again_does_not_override_a_typed_choice(tmp_path):
++    f = tmp_path / "terminal_voice.json"
++    _write(f, "on")
++    cli = _cli()
++    assert tvs.sync_window(cli, startup=True, path=f) == "on"
++    cli._voice_tts = False                          # Peter typed /voice tts in the window
++    _write(f, "on")                                 # rewritten, same value
++    assert tvs.sync_window(cli, path=f) is None
++    assert cli._voice_tts is False
++
++
++def test_file_present_at_start_wins_over_auto_enable(tmp_path, monkeypatch):
++    monkeypatch.setattr(cli_voice_mixin, "_config_section", lambda name: {"auto_enable": True})
++    f = tmp_path / "terminal_voice.json"
++    _write(f, "off")
++    cli = _cli(mode=True, tts=True)                 # auto_enable already turned it on
++    assert tvs.sync_window(cli, startup=True, path=f) == "off"
++    assert cli._voice_tts is False
++
++
++def test_file_removed_goes_back_to_what_the_window_started_with(tmp_path, monkeypatch):
++    monkeypatch.setattr(cli_voice_mixin, "_config_section", lambda name: {"auto_enable": True})
++    f = tmp_path / "terminal_voice.json"
++    cli = _cli(mode=True, tts=True)
++    tvs.sync_window(cli, startup=True, path=f)
++    _write(f, "off")
++    assert tvs.sync_window(cli, path=f) == "off"
++    f.unlink()                                      # the desk's undo of the change that made the file
++    assert tvs.sync_window(cli, path=f) == "on"
++    assert cli._voice_tts is True
++
++
++@pytest.mark.parametrize("text", ["not json", "[]", '{"voice": "loud"}', '{"voice": true}', "{}"])
++def test_a_broken_file_changes_nothing(tmp_path, text):
++    f = tmp_path / "terminal_voice.json"
++    cli = _cli(mode=True, tts=True)
++    tvs.sync_window(cli, startup=True, path=f)
++    f.write_text(text)
++    assert tvs.sync_window(cli, path=f) is None
++    assert cli._voice_tts is True
++
++
++def test_headless_runs_never_act(tmp_path, monkeypatch):
++    monkeypatch.setattr(cli_voice_mixin, "_stdin_is_terminal", lambda: False)
++    f = tmp_path / "terminal_voice.json"
++    _write(f, "on")
++    cli = _cli()
++    assert tvs.sync_window(cli, startup=True, path=f) is None
++    assert (cli._voice_mode, cli._voice_tts, cli.enabled) == (False, False, 0)
++
++
++def test_voice_unavailable_leaves_speech_off(tmp_path):
++    f = tmp_path / "terminal_voice.json"
++    _write(f, "on")
++    cli = _cli()
++    cli._enable_voice_mode = lambda: None           # no mic / requirements missing: stays off
++    assert tvs.sync_window(cli, startup=True, path=f) is None
++    assert cli._voice_tts is False
++
++
++def test_an_error_never_escapes(tmp_path):
++    f = tmp_path / "terminal_voice.json"
++    _write(f, "on")
++    cli = _cli()
++
++    def boom():
++        raise RuntimeError("audio stack exploded")
++    cli._enable_voice_mode = boom
++    assert tvs.sync_window(cli, startup=True, path=f) is None
++
++
++def test_the_switch_lives_in_the_profiles_own_home(tmp_path, monkeypatch):
++    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
++    assert tvs.switch_path() == tmp_path / "terminal_voice.json"
++
++
++def test_every_turn_and_the_window_start_look_at_the_switch():
++    import inspect
++    from hermes_cli import cli_chat_turn_mixin, cli_tui_mixin
++    turn = inspect.getsource(cli_chat_turn_mixin.CLIChatTurnMixin._chat_setup_turn_audio)
++    start = inspect.getsource(cli_tui_mixin.CLITuiMixin._tui_wake_startup)
++    assert "sync_window(self)" in turn
++    assert "sync_window(self, startup=True)" in start

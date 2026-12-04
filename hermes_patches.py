@@ -11,6 +11,10 @@ Hermes folder, as a plain diff plus one line in a manifest:
     python3 hermes_patches.py apply     put back the missing ones: backup first, `git apply` only when it
                                         fits cleanly, read back, nothing forced, nothing half-done
 
+When the backup folder has no manifest (a fresh clone, a new Mac), `check` and `apply` use this repository's own
+copy in docs/hermes-patches instead (portability brief 2026-11-25); `apply` still saves its backups in the backup
+folder, never in the repository.
+
 "In" is decided by marker text from the manifest, not by an exact diff match, so a harmless change around a
 patch after an update does not make it look lost. "Missing, fits" can be re-applied; "missing, conflict"
 means the code around it changed upstream and needs a person (the diff is the recipe).
@@ -42,11 +46,27 @@ STATE_WORDS = {
 }
 
 
+# The copy of the patch list that travels with this repository (docs/hermes-patches, portability brief 2026-11-25):
+# used only when the backup folder has no manifest (a fresh clone, a new Mac, an emptied folder).
+REPO_PATCHES = Path(__file__).resolve().parent / "docs" / "hermes-patches"
+
+
+def has_manifest(folder: Path) -> bool:
+    return (Path(folder) / "manifest.json").is_file()
+
+
 @dataclass(frozen=True)
 class Locations:
     root: Path          # the Hermes program folder (a git checkout)
     patches: Path       # manifest.json + the diffs
     hermes_home: Path   # gateway.pid lives here
+    backups: Optional[Path] = None   # where `apply` saves files before changing them (None = next to the diffs)
+
+    @property
+    def source(self) -> str:
+        """'repo copy' when the patch list came from this repository (the backup folder had no manifest), else
+        'backup folder'. Only with_repo_fallback() sets `backups`, and only when it picked the repository's copy."""
+        return "repo copy" if self.backups is not None else "backup folder"
 
     @classmethod
     def for_home(cls, home: Path) -> "Locations":
@@ -54,11 +74,23 @@ class Locations:
         return cls(root=Path(home) / "hermes-agent", patches=Path(home) / "backups/local-patches", hermes_home=Path(home))
 
     @classmethod
+    def with_repo_fallback(cls, home: Path, repo_copy: Optional[Path] = None) -> "Locations":
+        """The standard layout, except that the patch list comes from this repository's copy when the backup folder
+        has no manifest. Backups made by `apply` still go to the backup folder, never into the repository."""
+        std = cls.for_home(home)
+        copy = Path(repo_copy) if repo_copy is not None else REPO_PATCHES
+        if has_manifest(std.patches) or not has_manifest(copy):
+            return std
+        return cls(root=std.root, patches=copy, hermes_home=std.hermes_home, backups=std.patches)
+
+    @classmethod
     def default(cls) -> "Locations":
         home = Path(os.environ.get("VOICE_DESK_HERMES_HOME", Path.home() / ".hermes"))
-        std = cls.for_home(home)
-        return cls(root=Path(os.environ.get("VOICE_DESK_HERMES_AGENT", std.root)),
-                   patches=Path(os.environ.get("VOICE_DESK_HERMES_PATCHES", std.patches)), hermes_home=home)
+        std = cls.with_repo_fallback(home)
+        root = Path(os.environ.get("VOICE_DESK_HERMES_AGENT", std.root))
+        if os.environ.get("VOICE_DESK_HERMES_PATCHES"):              # an explicit folder wins, as before
+            return cls(root=root, patches=Path(os.environ["VOICE_DESK_HERMES_PATCHES"]), hermes_home=home)
+        return cls(root=root, patches=std.patches, hermes_home=home, backups=std.backups)
 
 
 @dataclass(frozen=True)
@@ -260,7 +292,7 @@ def apply_missing(loc: Optional[Locations] = None, *, backup_base: Optional[Path
     alone; patches that do not fit are reported, never forced."""
     loc = loc or Locations.default()
     now = now or _dt.datetime.now()
-    backup_base = backup_base or loc.patches
+    backup_base = backup_base or loc.backups or loc.patches       # the repo copy is never written into
     folder = backup_base / f"pre-apply-{now.strftime('%Y%m%d-%H%M%S')}"
     results: list[ApplyResult] = []
     for p in load_manifest(loc):
@@ -307,6 +339,9 @@ def apply_missing(loc: Optional[Locations] = None, *, backup_base: Optional[Path
 def main(argv: list[str]) -> int:
     cmd = argv[1] if len(argv) > 1 else "check"
     loc = Locations.default()
+    if loc.source == "repo copy" and cmd in ("check", "apply"):
+        print(f"patch list: this repository's copy ({REPO_PATCHES.name}); the backup folder {loc.backups} "
+              "has no manifest")
     try:
         if cmd == "check":
             states = status(loc)
