@@ -29,6 +29,10 @@ blue a temporary override, red failed or changed behind the desk's back, grey of
   p  pause / resume the watcher
   m  restart an agent's window whose microphone is stuck (acd_micfix.py): offered only while the voice check says so
      (the agent's Home session cell is red "mic stuck"); asks first; an unarmed desk only shows the dry run
+  j  the window joins the Telegram chat's conversation (acd_tgjoin.py): on an agent whose Home session cell is red
+     "TG separate", types /resume <the Telegram private chat's session> into its window (the window stays open, nothing
+     is sent to Telegram); green only when the picture then shows ONE session. j again puts the window back. Asks
+     first; an unarmed desk only shows the dry run. NOT PROVEN LIVE yet
   o  mark a service out or back (modelcfg, models.toml): the "Fallback type" row shows each agent's type, Linear
      (a fixed order) or Split (Kylie: Brain and Hands on their own models), and the top strip what is marked out.
      o (or Enter on that row) shows the dry run first: what moves and the exact line changes. Only an armed desk
@@ -455,6 +459,14 @@ def marks_item(view: Any) -> Text:
 HOME_ROW = "Home session"
 HOME_FIXED = "a read-only picture; choosing a home and archiving strays is a later card"
 MIC_FIXED = "Enter opens nothing on this row; m restarts the window on its home session, after asking"
+JOIN_FIXED = ("a read-only picture; j puts the window on the Telegram chat's conversation (asks first, dry run unless "
+              "armed, not proven live yet)")
+
+
+def joinable(v: Any) -> bool:
+    """Is j offered for this agent: its window is on one session and its Telegram private chat on another."""
+    h = getattr(v, "home", None)
+    return h is not None and not h.error and h.window == HS.ATTACHED and h.telegram == HS.SEPARATE
 
 
 def mic_detail(v: D.AgentView) -> list:
@@ -477,7 +489,7 @@ def home_cell(v: D.AgentView) -> Cell:
     if v.mic_repair:
         return Cell(D.RED, "mic stuck · m restarts", mic_detail(v) + HS.detail(h), fixed=MIC_FIXED,
                     short="mic stuck · m")
-    return Cell(h.status, words, HS.detail(h), fixed=HOME_FIXED, short=short)
+    return Cell(h.status, words, HS.detail(h), fixed=JOIN_FIXED if joinable(v) else HOME_FIXED, short=short)
 
 
 def silent_cell(name: str, key: str) -> Cell:
@@ -2022,6 +2034,7 @@ class WiringPopup(ModalScreen[None]):
 
 
 REPAIR_KEYS = "Esc closes this box (a restart that has begun goes on; every step is also written to micfix.log)"
+JOIN_KEYS = "Esc closes this box (a join that has begun goes on; every step is also written to tgjoin.log)"
 
 
 class RepairPopup(ModalScreen[None]):
@@ -2031,16 +2044,16 @@ class RepairPopup(ModalScreen[None]):
     CSS = _POPUP_CSS.format(name="RepairPopup") + "#box { width: 120; } #box-body { height: auto; max-height: 32; }"
     BINDINGS = [Binding("escape", "close", "close")]
 
-    def __init__(self, title: str, intro: Text) -> None:
+    def __init__(self, title: str, intro: Text, keys: str = REPAIR_KEYS) -> None:
         super().__init__()
-        self.title_words, self.lines = title, [intro]
+        self.title_words, self.lines, self.keys_words = title, [intro], keys
 
     def compose(self) -> ComposeResult:
         with Vertical(id="box"):
             yield Static(self.title_words, id="box-title")
             with VerticalScroll(id="box-body"):
                 yield Static(join(self.lines), id="box-text")
-            yield Static(REPAIR_KEYS, id="box-keys")
+            yield Static(self.keys_words, id="box-keys")
 
     def add(self, words: str, status: Optional[str] = None) -> None:
         self.lines.append(line(status, words, tint=status is not None) if status else Text("  " + words))
@@ -2094,6 +2107,7 @@ _SHARED_KEYS = [Binding("t", "app.voice_test", "voice test", show=False),
                 Binding("p", "app.pause_watcher", "pause the watcher", show=False),
                 Binding("w", "app.wiring", "session wiring", show=False),
                 Binding("m", "app.mic_repair", "restart a window whose microphone is stuck", show=False),
+                Binding("j", "app.tg_join", "the window joins the Telegram chat's session", show=False),
                 Binding("o", "app.mark_service", "mark a service out or back", show=False)]
 
 # The letters are shown the way they are typed: plain lower-case keys, no Shift. Shown item by item, so a narrow
@@ -2102,6 +2116,7 @@ TABLE_KEYS = ("arrows move cell to cell", "Enter open the choices (on a row's na
               "s standard ladder", "t voice test", "l listener", "w session wiring", "n add", "d remove",
               "g add Telegram group", "u undo", "r restart review", "p pause watcher", "c read again", "q close")
 MIC_KEY = "m restart a window whose microphone is stuck"     # shown only while the voice check offers it
+JOIN_KEY = "j window joins the Telegram chat's session"       # shown only while a window and its Telegram are apart
 EDGE_WORDS = {"down": "that is the last row: nothing is below it", "up": "that is the first row: nothing is above it",
               "left": "that is the first column: the row names", "right": "that is the last column"}
 LABEL_WIDTH = 28
@@ -2130,12 +2145,14 @@ def names_base(rows: list, seen: int) -> int:
     return max(LABEL_WIDTH, min(need, seen // 3))
 
 
-def keys_text(width: int, note: str = "", mic: bool = False, mark: bool = False) -> Text:
+def keys_text(width: int, note: str = "", mic: bool = False, mark: bool = False, join: bool = False) -> Text:
     items = [Text(k, style=DIM) for k in TABLE_KEYS]
     if mark:                                    # the desk reads models.toml: o marks a service out or back
         items.insert(1 + TABLE_KEYS.index("s standard ladder"), Text(MARK_KEY, style=DIM))
     if mic:                                     # a window's microphone is stuck: the key that repairs it, in red
         items.insert(len(items) - 2, Text(MIC_KEY, style=COLOUR[D.RED]))
+    if join:                                    # a window and its Telegram private chat are on two sessions
+        items.insert(len(items) - 2, Text(JOIN_KEY, style=DIM))
     if note:
         items.append(Text(note, style=COLOUR[D.YELLOW]))
     return flow(items, width, gap="   ")
@@ -2308,7 +2325,9 @@ class TableScreen(Screen):
         self.query_one("#keys", Static).update(keys_text(app.text_width(), self.note,
                                                          mic=snap is not None and any(getattr(v, "mic_repair", "")
                                                                                       for v in snap.agents),
-                                                         mark=snap is not None and snap.fallback is not None))
+                                                         mark=snap is not None and snap.fallback is not None,
+                                                         join=snap is not None and any(joinable(v)
+                                                                                       for v in snap.agents)))
         if snap is None:
             return
         self.query_one("#warnings", Static).update(warnings_text(snap))
@@ -2524,7 +2543,7 @@ class Desk(App):
                  launcher_armed: bool = False, runner: Optional[Callable[[list], tuple]] = None,
                  usage: Optional[H.UsageReader] = None, watching: bool = True, listener: Any = None,
                  synth: Optional[Callable] = None, probe: Optional[Callable] = None,
-                 telegram: Optional[Callable] = None, mic_hands: Any = None) -> None:
+                 telegram: Optional[Callable] = None, mic_hands: Any = None, join_hands: Any = None) -> None:
         super().__init__()
         # the voice line's own plumbing. A desk built with its own collector (a test, a picture) gets none unless
         # it is handed one, so it can never reach the real listener by accident.
@@ -2534,6 +2553,11 @@ class Desk(App):
         self.mic_hands = mic_hands
         self.mic_real = mic_hands is None and collector is None
         self.mic_running = ""                                    # the profile whose window is being restarted now
+        # the hands that may type /resume into a window so it joins its Telegram chat's session (acd_tgjoin.Hands):
+        # the same rule, so a test desk never types into a real window
+        self.join_hands = join_hands
+        self.join_real = join_hands is None and collector is None
+        self.join_running = ""                                   # the agent whose window is being moved now
         # the one door to Telegram (getChatMember only, for the group rows): the same rule, so a test desk never
         # reaches the real Telegram by accident
         self.telegram = telegram if telegram is not None else (TG.telegram_ask if collector is None else None)
@@ -4390,6 +4414,127 @@ class Desk(App):
         finally:
             if not dry:
                 self.mic_running = ""
+                try:
+                    self.call_from_thread(self.action_reread)
+                except Exception:                        # noqa: BLE001
+                    pass
+
+    # -- j: the window joins the Telegram chat's session (acd_tgjoin.py; card C, Jarvis's decision 2026-12-04) --------
+    def tg_hands(self) -> Any:
+        """The hands for a join: the ones this desk was given, the real ones on the real desk, else None."""
+        if self.join_hands is None and self.join_real:
+            import acd_tgjoin
+            self.join_hands = acd_tgjoin.real_hands()
+        return self.join_hands
+
+    def action_tg_join(self) -> None:
+        """j on an agent's column: its window types /resume <the Telegram private chat's session>, so the window, voice
+        and Telegram are on ONE conversation; j again (while the window is still there) puts it back. Asks first, in
+        plain words. An unarmed desk only shows the dry run. Not proven live: the box says so."""
+        import acd_tgjoin as TJ
+        col = self.chosen()
+        if col is None or not is_agent(col) or getattr(col, "home", None) is None:
+            self.push_screen(NoticePopup("The window joins the Telegram chat's conversation", Text(
+                "j puts a Hermes agent's window on the conversation its Telegram private chat uses. Put the cursor on "
+                "that agent's column first (its Home session cell says \"TG separate\").")))
+            return
+        name, profile, h = col.name, col.profile, col.home
+        if self.join_running:
+            self.push_screen(NoticePopup(f"{name}: window and Telegram", Text(
+                f"A join is already running ({self.join_running}). One at a time.")))
+            return
+        rec = TJ.undo_for(h, TJ.read_record(TJ.record_path(self.edit.state)))
+        if rec is None and not joinable(col):
+            why = (f"{name}'s window and Telegram private chat are already on ONE session." if h.status == HS.GREEN
+                   else h.telegram_why if h.window == HS.ATTACHED else h.window_why)
+            self.push_screen(NoticePopup(f"{name}: window and Telegram", join([
+                Text(f"Nothing for j to do: {why}"),
+                Text("j is offered when the window is on one session and the Telegram private chat on another (the "
+                     "Home session cell says \"TG separate\").", style=DIM)])))
+            return
+        dry = not self.is_armed
+        undo = rec is not None
+        win = h.window_session
+        if undo:
+            old = TJ.named(str(rec.get("old_title") or ""), str(rec["old"]))
+            title = f"Put {name}'s window back on its old conversation?" + (" (dry run)" if dry else "")
+            body = [Text(f"Now: {name}'s window is on the Telegram chat's conversation {TJ.named(win.title, win.id)}; "
+                         f"the desk moved it there from {old}."), Text(""),
+                    Text(f"What will happen: the desk types /resume {TJ.short(str(rec['old']))} into {name}'s window. "
+                         "The window stays open and goes back to its old conversation. The Telegram private chat stays "
+                         "where it is; nothing is sent to Telegram.")]
+            ask = f"yes, put {name}'s window back now" if not dry else "yes, show the dry run (nothing is typed)"
+        else:
+            tg = h.telegram_sessions[0]
+            title = f"Put {name}'s window on its Telegram chat's conversation?" + (" (dry run)" if dry else "")
+            body = [Text(f"Now: {name}'s window is on {TJ.named(win.title, win.id)}; {name}'s Telegram private chat is "
+                         f"on {TJ.named(tg.title, tg.id)}: two conversations."), Text(""),
+                    Text(f"What will happen: the desk types /resume {TJ.short(tg.id)} into {name}'s window. The window "
+                         "stays open (nothing closes it) and switches to the Telegram chat's conversation, so the "
+                         "window, voice and Telegram are on ONE conversation. Nothing is sent to Telegram."),
+                    Text(f"The window's conversation now ({TJ.named(win.title, win.id)}) is not deleted: Hermes marks it "
+                         f"left. Undo: j again on {name}'s column types /resume back to it.")]
+            ask = f"yes, move {name}'s window now" if not dry else "yes, show the dry run (nothing is typed)"
+        body += [Text(f"The desk will not start while a turn is running (in the window or in Telegram) or while "
+                      f"something is typed and not sent in {name}'s window: it says so and types nothing.",
+                      style=COLOUR[D.YELLOW]),
+                 Text(TJ.NOT_PROVEN, style=COLOUR[D.YELLOW]),
+                 Text(""), Text("The steps:", style="bold")]
+        body += [Text("  " + s) for s in TJ.steps_words(name, profile, undo)]
+        body += [Text(""), self.dry_line()]
+
+        def go(yes: bool) -> None:
+            if not yes:
+                return
+            head = f"{name}: window " + ("back to its old conversation" if undo else "joins the Telegram chat")
+            popup = RepairPopup(head + (": dry run, nothing is typed" if dry else ""),
+                                Text("Dry run: the desk only reads; nothing is typed or written." if dry else
+                                     "Every step is shown here as it happens.",
+                                     style=COLOUR[D.YELLOW] if dry else COLOUR[D.RED]),
+                                keys="Esc closes this box" if dry else JOIN_KEYS)
+            self.push_screen(popup)
+            if not dry:
+                self.join_running = name
+            self.run_tg_join(profile, name, dry, undo, popup)
+        self.push_screen(NoticePopup(title, join(body), ask=ask), go)
+
+    @work(thread=True, group="acd-tgjoin")
+    def run_tg_join(self, profile: str, name: str, dry: bool, undo: bool, popup: "RepairPopup") -> None:
+        """The join (or its undo), on the desk (closing the box never stops it half way). Each step goes to the box
+        and, for a real one, to tgjoin.log in the desk's own folder."""
+        import acd_tgjoin as TJ
+
+        def tell(words: str, status: Optional[str] = None) -> None:
+            try:
+                self.call_from_thread(popup.add, words, status)
+            except Exception:                            # noqa: BLE001  the desk is closing: the log still has it
+                pass
+        try:
+            hands = self.tg_hands()
+            if hands is None:
+                if dry:
+                    for s in TJ.steps_words(name, profile, undo):
+                        tell(s)
+                tell("This desk was not given a way to reach the windows (a test or picture desk): nothing was "
+                     "looked at, typed or written.", D.YELLOW)
+                return
+            folder = self.edit.state
+            job = TJ.Join(hands, log_path=None if dry else TJ.log_path(folder), record_path=TJ.record_path(folder),
+                          on_step=None if dry else tell)
+            out = job.run(profile, name, dry=dry, undo=undo)
+            if dry:
+                for s in out.steps[:-1]:                 # the last step is "right now ...": said once, below
+                    tell(s)
+                tell(out.said, D.YELLOW)
+                tell(TJ.NOT_PROVEN, D.YELLOW)
+            else:
+                tell(out.said, D.GREEN if out.ok else D.RED)
+        except Exception as e:                           # noqa: BLE001  a failed join must never take the desk down
+            tell(f"The join stopped on an error ({type(e).__name__}: {str(e)[:120]}). Look at {name}'s window; "
+                 "nothing more was typed.", D.RED)
+        finally:
+            if not dry:
+                self.join_running = ""
                 try:
                     self.call_from_thread(self.action_reread)
                 except Exception:                        # noqa: BLE001

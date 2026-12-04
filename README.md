@@ -153,6 +153,17 @@ read the whole team at a glance, and Enter on a cell opens a small menu of the c
   and written to `~/.voice_desk/micfix.log`. On a desk that is not armed `m` is a dry run: the steps, and whether it
   would go ahead right now; nothing is pressed. Nothing restarts a window by itself. A read-only dry run from the
   command line: `.venv/bin/python acd_micfix.py assistant`.
+- **The window joins the Telegram chat's conversation (j). NOT PROVEN LIVE yet.** When an agent's Home session cell
+  is red "TG separate" (its window on one conversation, its Telegram private chat on another), `j` on that column
+  asks first, in plain words, then types `/resume <the Telegram chat's session>` into the window. The window stays
+  open and switches in place; nothing is sent to Telegram. It refuses while a turn runs (in the window or in
+  Telegram) or while something is typed and not sent, and shows green only when the session picture, read again,
+  shows the window and the Telegram private chat on ONE session; Hermes' refusal is repeated word for word, and a
+  window that does not move is said. A note of the window's old conversation is kept first, so `j` again puts the
+  window back (`/resume <old session>`). Unarmed, `j` is a dry run that types and writes nothing. Why this way round
+  (the windows refuse `/handoff`): `docs/telegram-joins-the-window-session.md`. A read-only dry run from the
+  command line: `.venv/bin/python acd_tgjoin.py assistant`. The first live try is Claude Code and Kylie on a named
+  test session.
 
 ```bash
 ./acd.sh            # look, and try changes as dry runs
