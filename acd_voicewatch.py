@@ -24,8 +24,10 @@ RED (the desk's top strip, and ONE macOS notification per failure streak, never 
 It only READS: `herdr pane list`, `herdr pane read` / `pane get` (the switchboard's own reads), the listener's log and
 status file, and per agent Hermes' record of its live terminal chat (+ one `ps`) and the end of its logs/errors.log.
 It never presses a key, never types, never changes a session, never sends anything anywhere except the
-one local notification. Install as a launchd job with ./install_voicewatch.sh (one check a minute, nothing kept
-running in between).
+one local notification. Besides voicewatch.json it writes one more file of its own, ~/.voice_desk/voice_homes.json:
+the session each open window holds (the desk's session picture, acd_sessions.py, read-only), kept after the window
+closes, so "voice reaches: background" (voice_reach.py) knows which session to resume. Install as a launchd job with
+./install_voicewatch.sh (one check a minute, nothing kept running in between).
 
     .venv/bin/python acd_voicewatch.py --once [--no-notify]    one check: write voicewatch.json and print it
     .venv/bin/python acd_voicewatch.py --show                  print the last check, look at nothing
@@ -226,6 +228,7 @@ class Probe:
     now: Callable[[], float] = time.time
     window_since: Callable[[str], float] = lambda profile: 0.0   # profile -> when its window's Hermes started (0 = ?)
     hermes_log: Callable[[str], str] = lambda profile: ""        # profile -> the end of its own warnings log
+    homes: Callable[[], dict] = lambda: {}                       # profile -> the session its open window holds (known)
 
 
 def _clock(ts: float) -> str:
@@ -413,7 +416,11 @@ def notify_mac(title: str, text: str) -> None:
 def step(probe: Probe, path: Path, notify: Optional[Callable[[str, str], None]] = notify_mac) -> Watch:
     """One check, written to the file. A red condition that is NEW (not red on the previous check) gets ONE
     notification; while it stays red nothing more is sent; once it clears, the next time it turns red is a new
-    streak. notify=None sends nothing (the notified streaks are still remembered)."""
+    streak. notify=None sends nothing (the notified streaks are still remembered).
+
+    Also, next to the file: the session each open window holds (voice_reach.remember_homes, voice_homes.json), so
+    "voice reaches: background" knows the session a closed window last held (card B). A window whose session is not
+    known leaves the old record as it is."""
     w = check(probe)
     before = read(path)
     alerted = dict(before.alerted) if before is not None else {}
@@ -427,6 +434,11 @@ def step(probe: Probe, path: Path, notify: Optional[Callable[[str, str], None]] 
             pass
     w = dataclasses.replace(w, alerted=alerted)
     write(path, w)
+    try:
+        import voice_reach
+        voice_reach.remember_homes(path.with_name(voice_reach.HOMES_FILE), probe.homes() or {}, w.read_at)
+    except Exception:                                # noqa: BLE001  the home record never stops the check
+        pass
     return w
 
 
@@ -486,13 +498,27 @@ def tail_of(path: Path, size: int = LOG_TAIL_BYTES) -> str:
     return text if size >= end else text.split("\n", 1)[-1]
 
 
+def window_homes(views: dict) -> dict:
+    """profile -> the session its open window holds, only where the desk's session picture is sure (acd_sessions:
+    herdr was read, a window pane was seen, and the live terminal chat running in it is known)."""
+    import acd_sessions as HS
+    return {p: v.window_session.id for p, v in views.items()
+            if v.window == HS.ATTACHED and v.window_session is not None and v.window_panes}
+
+
 def real_probe() -> Probe:
     import acd_micfix
     import acd_mount
+    import acd_sessions as HS
     import panes
     import service
     import settings as S
     root = acd_micfix.hermes_root()
+    names = dict(S.HERMES_DISPLAY_NAMES)
+
+    def homes() -> dict:                             # the desk's own read-only session picture
+        return window_homes(HS.views(root, list(names), names, panes=HS.herdr_reader(S.HERDR_BIN),
+                                     pane_procs=HS.herdr_proc_reader(S.HERDR_BIN)))
     return Probe(
         panes_list=lambda: acd_mount.herdr_panes(S.HERDR_BIN),
         find_all=panes.find_all,
@@ -500,9 +526,10 @@ def real_probe() -> Probe:
         read_report=panes.read_report,
         log_tail=lambda: tail_of(S.STATE_DIR / "listener.log"),
         status=service.read_status,
-        names=dict(S.HERMES_DISPLAY_NAMES),
+        names=names,
         window_since=lambda profile: acd_micfix.window_since(root, profile),
-        hermes_log=lambda profile: acd_micfix.hermes_log(root, profile))
+        hermes_log=lambda profile: acd_micfix.hermes_log(root, profile),
+        homes=homes)
 
 
 def default_path() -> Path:

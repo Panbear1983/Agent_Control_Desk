@@ -59,8 +59,9 @@ def open_sessions(h: HS.HomeView) -> list:
 
 
 def voice_path(name: str, h: Optional[HS.HomeView], check: Optional[VW.AgentCheck], mode: str,
-               full: bool) -> tuple[str, str]:
-    """(status, the "voice -> window pane -> session" line)."""
+               full: bool, recorded: str = "") -> tuple[str, str]:
+    """(status, the "voice -> window pane -> session" line). recorded: the session the agent's window last held
+    (voice_homes.json): what a background turn resumes."""
     pane = check.pane if check is not None and check.pane else ""
     if not pane and h is not None and h.window_panes:
         pane = h.window_panes[0]
@@ -72,10 +73,10 @@ def voice_path(name: str, h: Optional[HS.HomeView], check: Optional[VW.AgentChec
         window = "not open"
     else:
         window = "unknown"
-    home = h.home.id if h is not None and h.home is not None else ""
-    r = VR.route(name, mode, window, home)
+    r = VR.route(name, mode, window, recorded)
     if r.to == VR.TO_BACKGROUND:
-        return VW.YELLOW, f"voice -> home session {sid(home, full)} in the background (the window is {window})"
+        return VW.YELLOW, (f"voice -> home session {sid(recorded, full)} in the background (the window is {window}; "
+                           "the session the window last held)")
     if r.to == VR.TO_NOWHERE:
         return VW.GREY, f"voice -> nowhere: {r.why}"
     sess = h.window_session if h is not None else None
@@ -99,6 +100,7 @@ def lines(snap: Any, full: bool = False) -> list:
     now = getattr(snap, "read_at", 0.0) or 0.0
     wv = getattr(snap, "voicewatch", None)
     modes = getattr(snap, "reach", None) or {}
+    homes = getattr(snap, "reach_homes", None) or {}
     out = [("title", f"Session wiring, read at {dt.datetime.fromtimestamp(now):%H:%M}" if now else "Session wiring")]
     if wv is None:
         out.append(("dim", "the voice check is not known to this desk"))
@@ -121,11 +123,12 @@ def lines(snap: Any, full: bool = False) -> list:
         status = h.status if h is not None else VW.GREY
         if check is not None and check.status == VW.RED:
             status = VW.RED
-        out.append(("head", f"{v.name} ({v.profile})  ·  voice reaches: {mode}"))
+        out.append(("head", f"{v.name} ({v.profile})  ·  voice reaches: {mode}"
+                            + (" when the window is closed" if mode == VR.BACKGROUND else " only")))
         if wv is not None and wv.watch is not None and not wv.stale and check is None:
             out.append((VW.GREY, f"  voice -> no \"hello {v.name}\": voice does not wake {v.name} by name"))
         else:
-            st, words = voice_path(v.name, h, check, mode, full)
+            st, words = voice_path(v.name, h, check, mode, full, homes.get(v.profile, ""))
             out.append((st, "  " + words))
         if check is not None:
             out.append((check.status, "  voice check: " + check.why))

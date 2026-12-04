@@ -339,12 +339,12 @@ class TheTopStrip(unittest.TestCase):
 
 
 # ---- 2. the wiring view ---------------------------------------------------------------------------------------------
-def wiring_world(states=None, modes=None):
+def wiring_world(states=None, modes=None, homes=None):
     w, hw = desk_world()
     path = Path(tempfile.mkdtemp(prefix="acd-vw-")) / "voicewatch.json"
     VW.step(probe(w.now, log=LOG, states=states or {}), path, None)
     w.paths = dataclasses.replace(w.paths, voicewatch=lambda now: VW.view(path, now),
-                                  reach=lambda: dict(modes or {}))
+                                  reach=lambda: dict(modes or {}), reach_homes=lambda: dict(homes or {}))
     return w, hw
 
 
@@ -376,14 +376,24 @@ class TheWiringView(unittest.TestCase):
         self.assertEqual(WI.sid("s-k-dm", False), "s-k-dm")
 
     def test_an_unreadable_window_is_red_here_too_and_background_mode_is_shown(self):
-        w, _hw = wiring_world(states={"wH:pT": "gone"}, modes={"assistant": "background"})
+        w, _hw = wiring_world(states={"wH:pT": "gone"}, modes={"assistant": "background"},
+                              homes={"assistant": "s-k-window"})
         got = WI.lines(F.edit_collect(w))
         text = "\n".join(t for _, t in got)
-        self.assertIn("Kylie (assistant)  ·  voice reaches: background", text)
-        self.assertIn("voice -> home session s-k-window in the background (the window is unreadable)", text)
+        self.assertIn("Kylie (assistant)  ·  voice reaches: background when the window is closed", text)
+        self.assertIn("voice -> home session s-k-window in the background (the window is unreadable; the session the "
+                      "window last held)", text)
         self.assertTrue([t for st, t in got if st == VW.RED and t.startswith(
             "  voice check: Kylie's window (wH:pT) is open but cannot be read (recent: empty, detection: empty")])
         self.assertIn('"Team chatter"  ·  a Telegram group chat uses it\n', text + "\n", "said once, not twice")
+
+    def test_background_with_no_recorded_home_says_nowhere_not_the_telegram_session(self):
+        """Card B: the home a background turn resumes is the session the WINDOW last held (the voice check's record),
+        never the Telegram private chat's session the picture falls back to when no window is open."""
+        w, _hw = wiring_world(states={"wH:pT": "gone"}, modes={"assistant": "background"})
+        text = "\n".join(t for _, t in WI.lines(F.edit_collect(w)))
+        self.assertIn("voice -> nowhere: Kylie's window is unreadable and there is no home session to resume", text)
+        self.assertNotIn("home session s-k-dm in the background", text)
 
     def test_an_agent_with_no_window_says_where_voice_goes(self):
         w, _hw = wiring_world()
@@ -521,12 +531,15 @@ class VoiceReaches(unittest.TestCase):
         self.assertEqual((route.to, reply, len(turns)), (VR.TO_NOWHERE, None, 1), "the default never runs a turn")
 
 
-class TheListenerIsUnchanged(unittest.TestCase):
-    def test_nothing_in_the_listener_reads_the_new_setting_yet(self):
+class TheListenerReadsItNow(unittest.TestCase):
+    def test_the_listener_reads_the_setting_and_the_switchboard_code_does_not(self):
+        """Card B made the setting real: listener.py asks voice_reach (tests/test_acd_voice_reach.py drives it).
+        The window code (panes.py) and the background brain (brain.py) are untouched by it."""
         root = Path(__file__).resolve().parents[1]
-        for name in ("listener.py", "panes.py", "brain.py"):
+        self.assertIn("voice_reach", (root / "listener.py").read_text(encoding="utf-8"))
+        for name in ("panes.py", "brain.py"):
             text = (root / name).read_text(encoding="utf-8")
-            self.assertNotIn("voice_reach", text, f"{name}: design only, nothing switched")
+            self.assertNotIn("voice_reach", text, name)
             self.assertNotIn("voicewatch", text)
 
 

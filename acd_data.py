@@ -167,6 +167,7 @@ class Paths:
     voicewatch: Optional[Callable] = None  # (now) -> acd_voicewatch.WatchView: the last voice check's file (read-only)
     reach: Optional[Callable] = None       # () -> profile -> "window" / "background" (voice_reach.py; shown only)
     fallback: Optional[Callable] = None    # () -> modelcfg.DeskView: fallback types and the marks (read-only)
+    reach_homes: Optional[Callable] = None  # () -> profile -> the session its window last held (voice_homes.json)
 
     @classmethod
     def default(cls) -> "Paths":
@@ -182,7 +183,7 @@ class Paths:
             grid=_grid_default(), lights=_lights_default(), mounts=_mounts_default(),
             voice_check=_voice_check_default(), windows=_windows_default(), groups=_groups_default(),
             homes=_homes_default(), voicewatch=_voicewatch_default(), reach=_reach_default(),
-            fallback=_fallback_default())
+            fallback=_fallback_default(), reach_homes=_reach_homes_default())
 
 
 def _fallback_default() -> Optional[Callable]:
@@ -207,11 +208,22 @@ def _voicewatch_default() -> Optional[Callable]:
 
 
 def _reach_default() -> Optional[Callable]:
-    """Where voice reaches each agent (voice_reach.py): ~/.voice_desk/voice_reach.json, read-only; no file = window."""
+    """Where voice reaches each agent (voice_reach.py): ~/.voice_desk/voice_reach.json, read-only here (the desk
+    changes it only through acd_reach.py); no file = window."""
     try:
         import voice_reach
         path = voice_reach.setting_path()
         return lambda: voice_reach.read_modes(path)
+    except Exception:                               # noqa: BLE001
+        return None
+
+
+def _reach_homes_default() -> Optional[Callable]:
+    """The session each agent's window last held (voice_reach.py, written by the voice check): read-only."""
+    try:
+        import voice_reach
+        path = voice_reach.homes_path()
+        return lambda: voice_reach.read_homes(path)
     except Exception:                               # noqa: BLE001
         return None
 
@@ -979,8 +991,9 @@ class Snapshot:
     voice_check: Optional[VoiceCheck] = None          # `voicecfg check`: None = not checked
     groups: tuple = ()                                # GroupView rows: the hand-added Telegram groups (acd_groups.py)
     voicewatch: Any = None                            # acd_voicewatch.WatchView: the last voice check (None = not read)
-    reach: dict = field(default_factory=dict)         # profile -> where voice reaches it (voice_reach.py), shown only
+    reach: dict = field(default_factory=dict)         # profile -> where voice reaches it (voice_reach.py)
     fallback: Any = None                              # modelcfg.DeskView: fallback types and marks (None = not read)
+    reach_homes: dict = field(default_factory=dict)   # profile -> the session its window last held (voice_homes.json)
 
 
 @dataclass(frozen=True)
@@ -1640,6 +1653,12 @@ def collect(paths: Paths, reader: Optional[LogReader] = None, yaml_loader: Calla
             reach = dict(paths.reach() or {})
         except Exception:                           # noqa: BLE001
             reach = {}
+    reach_homes: dict = {}
+    if paths.reach_homes is not None:
+        try:
+            reach_homes = dict(paths.reach_homes() or {})
+        except Exception:                           # noqa: BLE001
+            reach_homes = {}
     vcheck: Optional[VoiceCheck] = None
     if paths.voice_check is not None:
         try:
@@ -1664,7 +1683,7 @@ def collect(paths: Paths, reader: Optional[LogReader] = None, yaml_loader: Calla
                     watch_paused=bool(watch.paused) if watch is not None else False,
                     watch_notes=tuple(watch.notes) if watch is not None else (),
                     lights=lights, allowance_read=usage is not None and bool(usage), voice_check=vcheck, groups=groups,
-                    voicewatch=watchv, reach=reach, fallback=fallback)
+                    voicewatch=watchv, reach=reach, fallback=fallback, reach_homes=reach_homes)
 
 
 def _count(n: int, one: str, many: str) -> str:
