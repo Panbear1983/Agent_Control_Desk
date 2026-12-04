@@ -1,0 +1,118 @@
+# Agent Control Desk: an EXAMPLE list of agents (made-up names). Your own list is agents.toml, next to this file.
+#
+# agents.toml is yours and stays on your Mac: it is not in git (see .gitignore). `./acd.sh --setup` makes a blank one
+# from the [shared] part of this file (no agents yet); then the desk's n key adds your Hermes agents one at a time.
+# You may also copy this whole file to agents.toml and edit it by hand.
+#
+#     .venv/bin/python -m voicecfg check            # what differs from the live profiles (read-only)
+#     .venv/bin/python -m voicecfg sync --dry-run   # the exact line changes it would make
+#     .venv/bin/python -m voicecfg sync --apply     # back up, then write them
+#
+# sync writes each Hermes agent's values into ~/.hermes/profiles/<profile>/config.yaml, Claude's into
+# ~/.claude/voice-defaults.conf and Gemini's into ~/.gemini/config/hooks/voice-defaults.conf. Codex has no hook of
+# its own: only the desk speaks for it, straight from this file.
+# The listener reads names, greetings, hint words and mic settings at start (restart it after changing those);
+# voices are read fresh before every spoken line.
+#
+# Order of the [agents.*] blocks matters: it is the order names are matched and listed.
+# Optional keys left out of an agent's block are simply not managed for that agent.
+
+[shared]
+# The word that wakes an agent: "hello Nova". The extra spellings are how whisper writes "hello".
+greetings = ["hello", "hallo", "hullo", "helo"]
+# The words whisper is told to expect: put every agent's spoken name here, so the small model hears them right.
+whisper_prompt = "Nova, Pip, Claude, Gemini, Codex. Mute, unmute. Team room."
+# There is no shared voice: every agent speaks with its OWN voice below, one per language, and nothing else. If that
+# voice fails the line stays silent; an agent with no voice is silent.
+
+[shared.mic]
+# Microphone / silence detection for the listener and the window.
+pre_roll_sec = 0.6              # audio kept from before speech was detected
+speech_start_sec = 0.15         # how long sound must stay loud before it counts as speech
+silence_send_sec = 1.5          # the pause that acts as "send"
+max_utterance_sec = 90          # hard stop so a stuck mic cannot record forever
+min_speech_sec = 0.2            # anything shorter is a cough or a click
+noise_floor_start = 150.0       # int16 RMS guess before calibration
+speech_over_floor = 3.0         # speech = louder than floor * this (and above min_speech_rms)
+min_speech_rms = 250.0
+barge_in_over_floor = 4.0       # while a reply plays the mic hears the speakers too, so be stricter
+barge_in_sec = 0.5
+
+[shared.end_phrases]
+# The sentences that end a voice chat in a Hermes agent's window and hand the mic back to the desk. Written into
+# every profile's voice.stop_phrases as: always + (lead-in, phrase) for every lead-in and phrase, with every spelling
+# of each word listed under `spellings`.
+always = ["stop"]
+lead_ins = ["", "oh", "okay", "ok", "thanks", "thank you"]
+phrases = ["that's all", "no further questions"]
+spellings = { "that's" = ["that's", "that is", "that’s"] }   # the last one has a phone's curly apostrophe
+
+[team_room]
+# The Team Room by voice (only if you have the Team Room project): "hello team room, <prompt>" posts one prompt into
+# the live room; each agent's reply is read aloud in its own voice. Leave the block out to use these same defaults.
+greetings = ["hello", "hallo", "hullo", "helo"]
+names = ["team room", "team rooms", "teamroom"]
+continue_words = ["continue"]
+stop_words = ["stop"]
+prompt_sec = 10
+wait_sec = 900
+
+# ---- the agents --------------------------------------------------------------------------------
+# (./acd.sh --setup keeps everything ABOVE this line for a blank desk; the blocks below are examples)
+#
+# profile:   the Hermes profile's name (~/.hermes/profiles/<profile>); a block with `profile` is a Hermes agent
+# target:    "claude", "gemini" or "codex" for those terminal assistants
+# kind:      "hermes" (the desk's n key writes it) or "cli"; left out = read from the block
+# display:   the name shown on the desk and spoken back
+# names:     every spelling whisper may produce for the agent's name (the first is the name itself)
+# voice:     the ONLY English voice it speaks with (no voice = silent): a Kokoro name (af_heart, am_puck, ...) or a
+#            Microsoft Edge name (en-US-AvaNeural, ...)
+# voice_zh:  the ONLY Mandarin voice; none = a Chinese line stays silent
+# speed:     tts.edge.speed in the profile
+# command, effect:
+#            a voice made by the agent's own script: <command> <text file> <out file> <voice> [<effect>]
+# english_only: true = English only; a line with Chinese in it stays silent
+# auto_tts, silence_duration, silence_threshold, barge_in, barge_in_grace_seconds:
+#            the profile's voice-mode knobs (its top-level `voice:` block)
+# Optional, stored and shown by the desk: voices_extra = { ja = "ja-JP-NanamiNeural" }, voice_override = "auto",
+# quiet_hours = { tg_dm = "22:00-07:00" }
+
+[agents.claude]
+target = "claude"
+display = "Claude"
+names = ["claude", "claud", "clod", "claude code"]
+voice = "af_heart"                   # Kokoro, local
+voice_zh = "zh-TW-HsiaoChenNeural"
+
+[agents.gemini]
+target = "gemini"
+display = "Gemini"
+names = ["gemini", "jemini"]
+voice = "en-US-AriaNeural"
+
+[agents.codex]
+target = "codex"
+display = "Codex"
+names = ["codex", "code x"]
+voice = "en-GB-RyanNeural"
+
+# A made-up Hermes agent with a voice (the profile ~/.hermes/profiles/nova would have to exist)
+[agents.nova]
+kind = "hermes"
+profile = "nova"
+display = "Nova"
+names = ["nova", "nover"]
+voice = "en-US-AvaNeural"
+voice_zh = "zh-TW-HsiaoChenNeural"
+speed = 1.0
+auto_tts = true
+silence_duration = 3.0
+silence_threshold = 450
+barge_in = false
+
+# A made-up Hermes agent that stays silent (no voice line)
+[agents.pip]
+kind = "hermes"
+profile = "pip"
+display = "Pip"
+names = ["pip", "pipp"]
