@@ -635,9 +635,10 @@ class TheTable(unittest.IsolatedAsyncioTestCase):
         async with app.run_test(size=(200, 60)) as pilot:
             await pilot.pause()
             keys = {b.key for b in app.BINDINGS} | {b.key for b in acd.TableScreen.BINDINGS}
-            self.assertEqual(keys, {"q", "c", "u", "r", "p", "t", "l", "n", "d", "s", "g", "w", "m", "o"})  # g: a Telegram
-            # group row; w: the session wiring view (read-only); m: restart a window whose microphone is stuck;
-            # o: mark a service out or back (modelcfg, card t_2eb99c5a)
+            self.assertEqual(keys, {"q", "c", "u", "r", "p", "t", "l", "n", "d", "s", "g", "w", "m", "o", "j"})  # g: a
+            # Telegram group row; w: the session wiring view (read-only); m: restart a window whose microphone is stuck;
+            # o: mark a service out or back (modelcfg, card t_2eb99c5a); j: the window joins the Telegram chat's
+            # session (acd_tgjoin, card C)
             self.assertFalse(hasattr(acd, "TreeScreen"))                        # the tree is gone
             self.assertFalse(hasattr(acd, "GridScreen"))
 

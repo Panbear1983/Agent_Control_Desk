@@ -19,7 +19,7 @@ run on this Mac 2026-12-04: 1 passed). The user-guide page that describes `/hand
 
 So the plan in the brief (the desk types `/handoff telegram`, the window closes, the desk reopens it with the
 stuck-microphone machinery) cannot work on this version of Hermes. Stage 2 needs a decision first; three
-ways are listed at the end.
+ways are listed at the end. (Decided the same day: way 1. See "Stage 2, as decided" at the end.)
 
 ## The brief's four questions
 
@@ -103,3 +103,51 @@ The brief's design depends on `/handoff`, which today's windows refuse. Three wa
 3. **Telegram joins the window's conversation**, by Peter typing `/resume --all <window's title>` in
    Telegram. This needs an admin entry in that agent's Telegram settings first (a settings change Peter
    approves). The desk could only show the exact line and read the result afterwards.
+
+## Stage 2, as decided (Jarvis, 2026-12-04: way 1)
+
+**Built, tested with fakes, and NOT PROVEN LIVE.** Nobody has yet seen a real window join a real Telegram
+chat's conversation. The first live try is Claude Code and Kylie, on a named test session, with Peter's OK at
+that moment.
+
+What the desk does now: on an agent whose Home session cell is red "TG separate", the key <kbd>j</kbd> (cursor on
+that agent's column) asks first, in plain words, and then:
+
+1. Checks, reading only: the window is on one conversation and the Telegram private chat on another; exactly one
+   window is titled "Hermes — <profile>" and it is the one the session picture names; no turn is running in the
+   window's conversation or the Telegram one; nothing is typed and unsent in the window. Any "no" stops it here and
+   it says why. Nothing is typed.
+2. Keeps a note of the window's conversation now (`tgjoin.json` in the desk's own folder, `~/.voice_desk/acd/`),
+   so the undo knows where to go back to.
+3. Types `/resume <the Telegram chat's session>` and Enter into the window. That is the only thing it ever types.
+   No `/quit`, no `/handoff`, nothing sent to Telegram.
+4. Reads the session picture again, every 2 seconds for up to 30. It shows green **only** when the picture says
+   the window and the Telegram private chat are on ONE session. If Hermes prints its refusal in the window ("Failed
+   to switch session", "Session not found", "Agent is busy" ...), it stops at once and repeats Hermes' words. If
+   the window does not move, it says so (Hermes printing "Resumed session" is not enough: only the picture counts).
+   It never types a second time.
+
+Undo: <kbd>j</kbd> again on the same column, while the window is still on the conversation the desk moved it to,
+offers "put the window back": it types `/resume <the window's old session>` and is done only when the picture
+shows the window back there. The Telegram chat is never moved by the desk.
+
+On a desk that is not armed <kbd>j</kbd> is a dry run: the steps, and whether it would go ahead right now. Nothing
+is typed and nothing is written, not even the note. Every real step goes to `tgjoin.log` in the desk's folder.
+A read-only dry run from the command line: `.venv/bin/python acd_tgjoin.py assistant`.
+
+Seen on 2026-12-04 (the real desk, headless and NOT armed, `tools/acd_tgjoin_proof.py`, on a copy of the desk's
+folder, herdr behind a guard that lets only read-only questions through): Kylie's Home session cell is red "TG
+separate" and names <kbd>j</kbd>; the box says all of the above; the dry run says it would go ahead (window idle,
+nothing typed); nothing was typed into any window, nothing was written, herdr was never asked to type. For Simba's
+and Wanna Buffet's windows the dry run stops at step 1, because their input line shows Hermes' voice-mode hint
+("Voice mode | TTS on — Ctrl+B to record") in a way the desk reads as typed text. That errs on the safe side (it
+refuses); telling that hint apart is left for a follow-up.
+
+What the live proof should check (by code only, today):
+- the window's `/resume` of a Telegram session is not refused (`permission_denied` would show as "Failed to
+  switch session");
+- the session picture then shows one session, and a Telegram message lands in the window's conversation;
+- the undo puts the window back on its old conversation with its history.
+
+The cost, said once more: the shared conversation is the Telegram chat's, not the one the window was on. The
+window's old conversation is kept (Hermes marks it "resumed_other") and the undo goes back to it.
