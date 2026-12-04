@@ -1,0 +1,478 @@
+--- a/tools/browser_supervisor.py
++++ b/tools/browser_supervisor.py
+@@ -49,6 +49,9 @@
+ PAGE_ANSWER_TIMEOUT_S = 3.0
+ # Whole initial-attach budget: ``start()`` waits 15 s by default, connect included.
+ INITIAL_ATTACH_BUDGET_S = 12.0
++# Name of the isolated script world ``focus_page`` creates in an embedded login frame (local patch
++# vault-iframe-20261109: momo serves its login form from account.momoshop.com.tw inside the shop page).
++VAULT_FRAME_WORLD = "hermes-vault-frame"
+ 
+ 
+ def _page_targets_live_first(targets: List[dict[str, Any]]) -> List[dict[str, Any]]:
+@@ -118,6 +121,9 @@
+     domains and auto-attach. ``snapshot()`` / ``respond_to_dialog()`` / ``evaluate_runtime()``
+     are sync, thread-safe bridges onto that loop; all CDP I/O lives on the loop."""
+ 
++    # Class default too: a supervisor assembled without ``__init__`` (tests) evaluates in the top document.
++    _page_context_id: Optional[int] = None
++
+     def __init__(self, task_id: str, cdp_url: str, *, dialog_policy: str = DEFAULT_DIALOG_POLICY,
+                  dialog_timeout_s: float = DEFAULT_DIALOG_TIMEOUT_S) -> None:
+         if dialog_policy not in _VALID_POLICIES:
+@@ -144,6 +150,9 @@
+         self._pending_calls: dict[int, asyncio.Future] = {}
+         self._ws: Optional[ClientConnection] = None
+         self._page_session_id: Optional[str] = None
++        # Script context inside that session when ``focus_page`` picked an embedded login frame on the
++        # tab's own process (an isolated world of the frame); None = the session's top document.
++        self._page_context_id: Optional[int] = None
+         # Dialog auto-dismiss watchdog handles (per dialog id) + id generator.
+         self._dialog_watchdogs: dict[str, asyncio.TimerHandle] = {}
+         self._dialog_seq = 0
+@@ -237,7 +246,7 @@
+         if loop is None or not loop.is_running():
+             return _fail("supervisor loop is not running")
+         with self._state_lock:
+-            active, session_id = self._active, self._page_session_id
++            active, session_id, context_id = self._active, self._page_session_id, self._page_context_id
+         if not active:
+             return _fail("supervisor is not active")
+         if not session_id:
+@@ -247,6 +256,8 @@
+             # userGesture: clipboard / fullscreen APIs need user activation.
+             params = {"expression": expression, "returnByValue": by_value,
+                       "awaitPromise": await_promise, "userGesture": True}
++            if context_id is not None:  # a focused login frame: a gone frame fails here, never falls back
++                params["contextId"] = context_id
+             coro = self._cdp("Runtime.evaluate", params, session_id=session_id, timeout=timeout)
+             return _schedule(coro, loop, timeout=timeout + 1)
+ 
+@@ -287,49 +298,114 @@
+         (``scheme://host[:port]``). The initial attach picks the FIRST page target, but tools
+         that open their own tabs (browser_exec) put the login form somewhere else. With
+         ``accept`` (a JS expression) the first same-origin tab where it evaluates truthy wins,
+-        so a login and a checkout tab on one site resolve to the right one. Returns
+-        ``{"ok": True, "url"}`` or ``{"ok": False, "error"}``; on failure the previous session stays."""
++        so a login and a checkout tab on one site resolve to the right one. A login form served
++        from another origin inside an iframe (momo: the shop page frames account.momoshop.com.tw)
++        is found too: a child frame qualifies by ITS OWN origin, never by the tab's, and later
++        evaluations run inside that frame. Returns ``{"ok": True, "url"}`` (plus ``"in_frame": True``
++        for a frame) or ``{"ok": False, "error"}``; on failure the previous session stays."""
+         loop = self._loop
+         if loop is None or not loop.is_running():
+             return _fail("supervisor loop is not running")
+ 
+         async def _focus() -> dict[str, Any]:
+             from agent.vault_store import normalize_origin
+-            targets = (await self._cdp("Target.getTargets", timeout=timeout)).get("result", {}).get("targetInfos", [])
+-            candidates = []
+-            for t in _page_targets_live_first(targets):
+-                url = str(t.get("url") or "")
++
++            def wanted(url: str) -> bool:
++                # origin="" = any http(s) page (used to FIND the login tab before its origin is known)
+                 try:
+-                    # origin="" = any http(s) page (used to FIND the login tab before its origin is known)
+-                    if url.startswith(("http://", "https://")) and (not origin or normalize_origin(url) == origin):
+-                        candidates.append((t["targetId"], url))
++                    return url.startswith(("http://", "https://")) and (not origin or normalize_origin(url) == origin)
+                 except Exception:
+-                    continue
+-            deadline = time.monotonic() + timeout
+-            for target_id, url in candidates:
++                    return False
++
++            targets = (await self._cdp("Target.getTargets", timeout=timeout)).get("result", {}).get("targetInfos", [])
++            tabs = [t for t in _page_targets_live_first(targets) if str(t.get("url") or "").startswith(("http://", "https://"))]
++            # Tabs on the wanted origin first (stable sort keeps live-first); the rest only for an embedded frame.
++            tabs.sort(key=lambda t: not wanted(str(t.get("url") or "")))
++            oopifs = [t for t in targets if t.get("type") == "iframe" and wanted(str(t.get("url") or ""))]
++            deadline, matched = time.monotonic() + timeout, False
++            for tab in tabs:
+                 remaining = deadline - time.monotonic()
+                 if remaining <= 0:
+                     break
+                 # A frozen background tab never answers: skip it instead of failing the whole search.
+-                sid = await self._attach_live_page(target_id, timeout=min(remaining, PAGE_ANSWER_TIMEOUT_S))
++                sid = await self._attach_live_page(tab["targetId"], timeout=min(remaining, PAGE_ANSWER_TIMEOUT_S))
+                 if sid is None:
+                     continue
+-                if accept:
+-                    probe = await self._cdp("Runtime.evaluate", {"expression": accept, "returnByValue": True},
+-                                            session_id=sid, timeout=timeout)
+-                    if not probe.get("result", {}).get("result", {}).get("value"):
+-                        await self._cdp("Target.detachFromTarget", {"sessionId": sid}, timeout=timeout)
+-                        continue
+-                with self._state_lock:
+-                    self._page_session_id = sid
+-                return {"ok": True, "url": url}
+-            return _fail(f"no open page on {origin or 'any site'}" + (" with the expected form" if accept and candidates else ""))
++                url = str(tab.get("url") or "")
++                if wanted(url):
++                    matched = True
++                    if await self._accepts(sid, None, accept, timeout):
++                        return self._focus_on(sid, None, url)
++                frame = await self._focus_frame_in_tab(sid, oopifs, wanted, accept,
++                                                       min(max(deadline - time.monotonic(), 0.1), PAGE_ANSWER_TIMEOUT_S))
++                if frame is not None:
++                    return frame
++                await self._cdp("Target.detachFromTarget", {"sessionId": sid}, timeout=timeout)
++            return _fail(f"no open page on {origin or 'any site'}" + (" with the expected form" if accept and matched else ""))
+ 
+         try:
+             return _schedule(_focus(), loop, timeout=timeout + 1)
+         except Exception as exc:
+             return _err(exc)
+ 
++    def _focus_on(self, session_id: str, context_id: Optional[int], url: str) -> dict[str, Any]:
++        with self._state_lock:
++            self._page_session_id, self._page_context_id = session_id, context_id
++        return {"ok": True, "url": url}
++
++    async def _accepts(self, session_id: str, context_id: Optional[int], accept: Optional[str], timeout: float) -> bool:
++        if not accept:
++            return True
++        params: dict[str, Any] = {"expression": accept, "returnByValue": True}
++        if context_id is not None:
++            params["contextId"] = context_id
++        probe = await self._cdp("Runtime.evaluate", params, session_id=session_id, timeout=timeout)
++        return bool(probe.get("result", {}).get("result", {}).get("value"))
++
++    async def _focus_frame_in_tab(self, sid: str, oopifs: List[dict[str, Any]], wanted: Callable[[str], bool],
++                                  accept: Optional[str], timeout: float) -> Optional[dict[str, Any]]:
++        """Focus a child frame of the tab on ``sid`` whose OWN origin is wanted and where ``accept`` holds,
++        else None. A frame in the tab's process (same site: www → account) gets an isolated world, so page
++        scripts never see the vault's; a cross-site frame is its own target (``parentFrameId`` ties it to
++        this tab) and gets its own session. Any frame that errors is skipped."""
++        try:
++            tree = (await self._cdp("Page.getFrameTree", session_id=sid, timeout=timeout)).get("result", {}).get("frameTree") or {}
++        except Exception:
++            return None
++        local_ids: set = set()
++        stack, frames = [tree], []
++        while stack:
++            node = stack.pop(0)
++            frame = node.get("frame") or {}
++            local_ids.add(frame.get("id"))
++            stack.extend(node.get("childFrames") or [])
++            if frame.get("parentId") and wanted(str(frame.get("url") or "")) and wanted(str(frame.get("securityOrigin") or "")):
++                frames.append(frame)
++        for frame in frames:
++            try:
++                world = await self._cdp("Page.createIsolatedWorld", {"frameId": frame["id"], "worldName": VAULT_FRAME_WORLD},
++                                        session_id=sid, timeout=timeout)
++                ctx = world.get("result", {}).get("executionContextId")
++                if ctx is not None and await self._accepts(sid, ctx, accept, timeout):
++                    return {**self._focus_on(sid, ctx, str(frame.get("url"))), "in_frame": True}
++            except Exception:
++                continue
++        for target in oopifs:
++            if target.get("parentFrameId") not in local_ids:
++                continue
++            child = None
++            try:
++                child = (await self._cdp("Target.attachToTarget", {"targetId": target["targetId"], "flatten": True},
++                                         timeout=timeout))["result"]["sessionId"]
++                if await self._accepts(child, None, accept, timeout):
++                    return {**self._focus_on(child, None, str(target.get("url"))), "in_frame": True}
++            except Exception:
++                pass
++            if child:
++                with contextlib.suppress(Exception):
++                    await self._cdp("Target.detachFromTarget", {"sessionId": child}, timeout=timeout)
++        return None
++
+     # ── Supervisor loop internals ────────────────────────────────────────────
+ 
+     def _thread_main(self) -> None:
+@@ -414,6 +490,7 @@
+                 # are deliberately kept — they reconcile as fresh events arrive (worst case a
+                 # stale dialog entry is rejected with "no dialog is showing", logged only).
+                 self._page_session_id = None
++                self._page_context_id = None
+                 await self._attach_initial_page()
+                 self._set_active(True)
+                 last_success_at = time.time()
+@@ -480,7 +557,7 @@
+         attach = await self._cdp("Target.attachToTarget", {"targetId": target_id, "flatten": True}, timeout=timeout)
+         sid = attach["result"]["sessionId"]
+         if as_default:
+-            self._page_session_id = sid
++            self._page_session_id, self._page_context_id = sid, None
+         try:
+             await self._enable_page_domains(sid, timeout=timeout)
+         except TimeoutError:
+--- a/tools/browser_vault_tool.py
++++ b/tools/browser_vault_tool.py
+@@ -347,6 +347,15 @@
+     origin = _current_page_origin(effective_task_id)
+     if not origin:
+         return json.dumps({"success": False, "error": "Open the site's login page first; the login is saved for that page's origin."})
++    # Two-step logins (phone/email first, the password box created on step 2): with no password field anywhere
++    # the search above keeps the page AROUND a login frame (momo: www, not account), so asking now would bind
++    # the login to the wrong site. Refuse before asking; only a page that answers "no password field" refuses.
++    has_form = _eval_js(effective_task_id, _TAB_PROBES["login"])
++    if has_form.get("success") and not _parse_json_result(has_form.get("result")):
++        return json.dumps({"success": False, "error_type": "no_password_field",
++                           "error": ("No open page shows a password field yet, so nothing was asked or saved. On a "
++                                     "two-step login (phone number or email first), enter that and continue to the "
++                                     "password step, then call save_login again.")})
+     prompt = get_save_login_prompt_callback()
+     if prompt is None or not can_prompt_here():
+         return json.dumps({"success": False, "error_type": "prompt_unavailable",
+--- /dev/null
++++ b/tests/tools/test_browser_supervisor_login_iframe.py
+@@ -0,0 +1,252 @@
++"""browser_vault must find a login form that another origin serves inside an iframe (momo: the shop page on
++www.momoshop.com.tw frames account.momoshop.com.tw), and must only ever pick a frame by ITS OWN origin.
++``focus_page`` is what save_login / fill / enter_code call to find the form; ``evaluate_runtime`` then runs
++inside the chosen frame. save_login refuses on a two-step login's first step (no password field yet) instead
++of offering to save for the page around the frame. No real Chrome: ``_cdp`` is replaced by a fake browser."""
++
++from __future__ import annotations
++
++import asyncio
++import json
++import threading
++
++import pytest
++
++from tools import browser_supervisor as bs
++
++PROBE = "has-password-field"
++
++
++class _FakeBrowser:
++    """Tabs with frame trees. ``local`` frames live in the tab's process (reached via an isolated world);
++    ``iframe`` targets are cross-site frames with their own session. ``pw`` = frame ids / target ids whose
++    document holds a password field."""
++
++    def __init__(self, targets, trees, pw, frozen=()):
++        self.targets, self.trees, self.pw, self.frozen = targets, trees, set(pw), set(frozen)
++        self.session_target: dict[str, str] = {}
++        self.contexts: dict[int, str] = {}
++        self.evaluated: list[dict] = []
++        self.detached: list[str] = []
++
++    async def cdp(self, method, params=None, *, session_id=None, timeout=10.0):
++        params = params or {}
++        if method == "Target.getTargets":
++            return {"result": {"targetInfos": self.targets}}
++        if method == "Target.attachToTarget":
++            sid = f"S-{params['targetId']}"
++            self.session_target[sid] = params["targetId"]
++            return {"result": {"sessionId": sid}}
++        if method == "Target.detachFromTarget":
++            self.detached.append(self.session_target.get(params["sessionId"], "?"))
++            return {"result": {}}
++        target = self.session_target.get(session_id or "", "")
++        if target in self.frozen:
++            await asyncio.sleep(timeout)
++            raise TimeoutError(method)
++        if method == "Page.getFrameTree":
++            return {"result": {"frameTree": self.trees.get(target, {"frame": {"id": target}})}}
++        if method == "Page.createIsolatedWorld":
++            assert params["worldName"] == bs.VAULT_FRAME_WORLD
++            ctx = 100 + len(self.contexts)
++            self.contexts[ctx] = params["frameId"]
++            return {"result": {"executionContextId": ctx}}
++        if method == "Runtime.evaluate":
++            self.evaluated.append({"session": session_id, **params})
++            where = self.contexts[params["contextId"]] if "contextId" in params else target
++            return {"result": {"result": {"value": where in self.pw if params["expression"] == PROBE else where}}}
++        return {"result": {}}
++
++
++def _tab(tid, url, attached=False):
++    return {"targetId": tid, "type": "page", "url": url, "attached": attached}
++
++
++def _frame(fid, url, parent=None, origin=None):
++    f = {"id": fid, "url": url, "securityOrigin": origin if origin is not None else "/".join(url.split("/")[:3])}
++    if parent:
++        f["parentId"] = parent
++    return f
++
++
++def _tree(main, *children):
++    return {"frame": main, "childFrames": [{"frame": c} for c in children]}
++
++
++SHOP = "https://www.shop.example"
++ACCOUNT = "https://account.shop.example"
++
++
++def _momo_layout(child_origin=ACCOUNT, child_security_origin=None):
++    """Shop tab whose ONLY password field sits in a same-site, cross-origin iframe."""
++    return _FakeBrowser(
++        targets=[_tab("SHOP", f"{SHOP}/", attached=True)],
++        trees={"SHOP": _tree(_frame("SHOP", f"{SHOP}/"),
++                             _frame("LOGINFRAME", f"{child_origin}/login?x=1", parent="SHOP",
++                                    origin=child_security_origin))},
++        pw={"LOGINFRAME"},
++    )
++
++
++@pytest.fixture
++def run_focus(monkeypatch):
++    monkeypatch.setattr(bs, "PAGE_ANSWER_TIMEOUT_S", 0.05, raising=False)
++    loops = []
++
++    def _run(browser, origin, accept=PROBE):
++        sup = bs.CDPSupervisor(task_id="login-iframe", cdp_url="ws://127.0.0.1:9341/devtools/browser/x")
++        sup._cdp = browser.cdp  # type: ignore[method-assign]
++
++        async def _no_bridge(_sid):
++            return None
++
++        sup._install_dialog_bridge = _no_bridge  # type: ignore[method-assign]
++        loop = asyncio.new_event_loop()
++        threading.Thread(target=loop.run_forever, daemon=True).start()
++        loops.append(loop)
++        sup._loop = loop
++        return sup, sup.focus_page(origin, accept=accept, timeout=1.0)
++
++    yield _run
++    for loop in loops:
++        loop.call_soon_threadsafe(loop.stop)
++
++
++def test_fill_finds_the_login_frame_inside_the_shop_page(run_focus):
++    """fill for an item saved on the ACCOUNT origin: the open tab is the shop page, the form is in its iframe."""
++    browser = _momo_layout()
++    sup, result = run_focus(browser, ACCOUNT)
++    assert result == {"ok": True, "url": f"{ACCOUNT}/login?x=1", "in_frame": True}
++    assert sup._page_session_id == "S-SHOP"
++    assert browser.contexts[sup._page_context_id] == "LOGINFRAME"
++
++
++def test_save_login_search_finds_the_framed_form_and_reports_the_frame_url(run_focus):
++    """save_login searches with origin "" and then reads the origin from the focused document: that must be
++    the frame (account origin), not the shop page around it."""
++    browser = _momo_layout()
++    sup, result = run_focus(browser, "")
++    assert result["ok"] and result["in_frame"] and result["url"].startswith(ACCOUNT)
++    assert browser.contexts[sup._page_context_id] == "LOGINFRAME"
++
++
++def test_item_for_the_shop_origin_is_never_pointed_at_the_account_frame(run_focus):
++    """Strict origin: the tab's own origin does not lend itself to a frame of another origin."""
++    browser = _momo_layout()
++    sup, result = run_focus(browser, SHOP)
++    assert result["ok"] is False and "expected form" in result["error"]
++    assert sup._page_session_id is None and sup._page_context_id is None
++
++
++def test_a_frame_of_a_third_origin_is_never_picked(run_focus):
++    browser = _momo_layout(child_origin="https://evil.example")
++    sup, result = run_focus(browser, ACCOUNT)
++    assert result["ok"] is False
++    assert sup._page_context_id is None
++    assert not browser.contexts  # no world was even created in the foreign frame
++
++
++def test_a_sandboxed_frame_with_an_opaque_origin_is_skipped(run_focus):
++    """``sandbox`` without allow-same-origin: URL says account, real origin is "null"."""
++    browser = _momo_layout(child_security_origin="null")
++    sup, result = run_focus(browser, ACCOUNT)
++    assert result["ok"] is False and sup._page_context_id is None
++
++
++def test_a_tab_on_the_item_origin_still_wins_over_a_frame(run_focus):
++    """The login page opened directly keeps working exactly as before (top document, no context)."""
++    browser = _momo_layout()
++    browser.targets.append(_tab("DIRECT", f"{ACCOUNT}/login"))
++    browser.pw.add("DIRECT")
++    sup, result = run_focus(browser, ACCOUNT)
++    assert result == {"ok": True, "url": f"{ACCOUNT}/login"}
++    assert sup._page_session_id == "S-DIRECT" and sup._page_context_id is None
++
++
++def test_cross_site_iframe_is_reached_through_its_own_target(run_focus):
++    """An out-of-process iframe is not in the tab's frame tree; its iframe target names the tab's frame
++    as ``parentFrameId``, and the vault evaluates in that target's own session."""
++    browser = _FakeBrowser(
++        targets=[_tab("SHOP", "https://shop.other.example/", attached=True),
++                 {"targetId": "XFRAME", "type": "iframe", "url": f"{ACCOUNT}/login", "parentFrameId": "SHOP"}],
++        trees={"SHOP": _tree(_frame("SHOP", "https://shop.other.example/"))},
++        pw={"XFRAME"},
++    )
++    sup, result = run_focus(browser, ACCOUNT)
++    assert result == {"ok": True, "url": f"{ACCOUNT}/login", "in_frame": True}
++    assert sup._page_session_id == "S-XFRAME" and sup._page_context_id is None
++
++
++def test_cross_site_iframe_of_an_unreachable_tab_is_not_used(run_focus):
++    """An iframe target is only tried through a tab that answered (a frozen tab's frame is never attached)."""
++    browser = _FakeBrowser(
++        targets=[_tab("FROZEN", "https://shop.other.example/"),
++                 {"targetId": "XFRAME", "type": "iframe", "url": f"{ACCOUNT}/login", "parentFrameId": "FROZEN"}],
++        trees={}, pw={"XFRAME"}, frozen={"FROZEN"},
++    )
++    sup, result = run_focus(browser, ACCOUNT)
++    assert result["ok"] is False
++    assert "XFRAME" not in browser.session_target.values()
++
++
++def test_evaluate_runtime_runs_inside_the_focused_frame(run_focus):
++    browser = _momo_layout()
++    sup, result = run_focus(browser, ACCOUNT)
++    assert result["ok"]
++    sup._active = True
++    out = sup.evaluate_runtime("whoami")
++    assert out == {"ok": True, "result": "LOGINFRAME", "result_type": "undefined"}
++    assert browser.evaluated[-1]["contextId"] == sup._page_context_id
++
++
++def test_focusing_a_top_document_again_drops_the_frame_context(run_focus):
++    browser = _momo_layout()
++    browser.targets.append(_tab("DIRECT", f"{ACCOUNT}/login"))
++    browser.pw.add("DIRECT")
++    sup, _ = run_focus(browser, "")  # shop tab is live-first: its framed form wins the any-origin search
++    assert sup._page_context_id is not None
++
++    async def again():
++        return await sup._attach_live_page("DIRECT", timeout=1.0, as_default=True)
++
++    asyncio.run_coroutine_threadsafe(again(), sup._loop).result(timeout=2)
++    assert sup._page_session_id == "S-DIRECT" and sup._page_context_id is None
++
++
++# ── save_login on a two-step login (password box only created on step 2) ─────────────────────────────
++
++def _save_login_with(monkeypatch, page_has_password):
++    """Run save_login with the browser side stubbed: the tab search found nothing, the current document is
++    the shop page around the login frame and answers the password-field probe with ``page_has_password``."""
++    from unittest.mock import MagicMock
++
++    from agent.vault_backends import unlock as unlock_mod
++    from tools import browser_vault_tool as bvt
++
++    asked, store = [], MagicMock()
++    monkeypatch.setattr(bvt, "_focus_bound_origin", lambda *a, **k: None)
++    monkeypatch.setattr(bvt, "_current_page_origin", lambda task_id: SHOP)
++    monkeypatch.setattr(bvt, "_eval_js", lambda task_id, expr: {"success": True, "result": page_has_password})
++    monkeypatch.setattr(bvt, "browser_vault_fill", lambda handle, task_id=None: json.dumps({"success": True}))
++    monkeypatch.setattr("agent.vault_store.get_vault_store", lambda: store)
++    monkeypatch.setattr("agent.vault_backends.unlock.can_prompt_here", lambda: True)
++    unlock_mod.set_save_login_prompt_callback(lambda origin, host: (asked.append(origin), None)[1])
++    try:
++        out = json.loads(bvt.browser_vault_save_login(task_id="two-step"))
++    finally:
++        unlock_mod.set_save_login_prompt_callback(None)
++    return out, asked, store
++
++
++def test_save_login_on_the_phone_step_asks_nothing_and_saves_nothing(monkeypatch):
++    """momo's phone-first step: no password field anywhere yet. Asking now would offer to save the login for
++    the shop page around the frame (wrong site); the tool refuses and says to continue to the password step."""
++    out, asked, store = _save_login_with(monkeypatch, page_has_password=False)
++    assert out["success"] is False and out["error_type"] == "no_password_field"
++    assert "password step" in out["error"]
++    assert asked == [] and not store.add_item.called
++
++
++def test_save_login_with_a_password_field_still_asks_the_user(monkeypatch):
++    out, asked, _ = _save_login_with(monkeypatch, page_has_password=True)
++    assert asked == [SHOP] and out["error_type"] == "save_declined"

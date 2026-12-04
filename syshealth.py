@@ -8,6 +8,7 @@
     watcher           the check that puts drifted settings back as the panel set them: OK / paused / not
                       running / cannot repair (watcher.py; p on the desk pauses it)
     Mac output        volume, mute and which speaker/headphones are the output right now
+    voice needs       everything the voice needs outside the desk's folder is on this Mac (acd_doctor.py)
 
 Read-only and gentle: a handful of small file reads and one osascript call, done once per refresh
 by the caller, never per row.
@@ -140,5 +141,17 @@ def watcher(paths: G.Paths) -> Light:
     return Light(ok, label, detail)
 
 
+def voice_deps(paths: Optional[G.Paths] = None) -> Light:
+    """Everything the voice needs outside the desk's folder (acd_doctor.py, portability brief 2026-11-25): green when
+    all of it is on this Mac, red naming what is missing. File checks only, cached 30 s; `acd_doctor.py` lists it all."""
+    try:
+        import acd_doctor
+        ok, label, detail = acd_doctor.light()
+    except Exception as e:                          # noqa: BLE001  a failed look must never take the strip down
+        return Light(None, "voice needs: not checked", f"acd_doctor could not run ({type(e).__name__})")
+    return Light(ok, label, detail)
+
+
 def collect(paths: G.Paths) -> list[Light]:
-    return [voice_engine(paths), gateway(paths), speech_queue(paths), hermes_fixes(paths), watcher(paths), mac_output()]
+    return [voice_engine(paths), gateway(paths), speech_queue(paths), hermes_fixes(paths), watcher(paths), mac_output(),
+            voice_deps(paths)]

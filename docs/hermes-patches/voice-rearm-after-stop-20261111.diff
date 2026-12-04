@@ -1,0 +1,22 @@
+diff --git a/hermes_cli/cli_voice_mixin.py b/hermes_cli/cli_voice_mixin.py
+index 92c2e4af585..1994cdc8de2 100644
+--- a/hermes_cli/cli_voice_mixin.py
++++ b/hermes_cli/cli_voice_mixin.py
+@@ -226,6 +235,17 @@ class CLIVoiceMixin:
+                     # Bare "stop" (or configured phrase) ends the voice chat, not a turn.
+                     _cprint(f"{_DIM}{t('cli.voice.stop_phrase')}{_RST}")
+                     self._disable_voice_mode()
++                    # Peter 2026-11-11 (local patch): a spoken stop phrase ends only the live
++                    # chat; voice stays armed (speaker on, Ctrl+B to record). A typed
++                    # "/voice off" still turns voice fully off. Opt out: voice.rearm_after_stop: false.
++                    try:
++                        from utils import is_truthy_value
++                        if is_truthy_value(_config_section("voice").get("rearm_after_stop", True), default=True):
++                            self._enable_voice_mode()
++                            self._voice_continuous = False
++                    except Exception as _e:
++                        from cli import logger as _lg
++                        _lg.warning("voice: re-arm after stop phrase failed: %s", _e)
+                     return
+                 self._attached_images.clear()
+                 self._voice_invalidate()

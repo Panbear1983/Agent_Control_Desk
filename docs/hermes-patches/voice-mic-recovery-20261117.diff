@@ -1,0 +1,579 @@
+--- a/tools/voice_mode.py
++++ b/tools/voice_mode.py
+@@ -546,8 +546,117 @@
+ def _take_live_session(wav_path: str) -> Any:
+     with _LIVE_LOCK:
+         return _LIVE_SESSIONS.pop(wav_path, None)
++
++
++# ── Stuck stream closes (Peter 2026-11-17, local patch) ──
++# Closing an InputStream can hang inside CoreAudio; _close_stream_with_timeout gives up waiting
++# and leaves that close running in a daemon thread. Opening the next stream while it is still
++# stuck could hang the same way with no error, so Ctrl+B silently did nothing until the window
++# was restarted. While a close is pending (or after one got stuck) the next open waits for it
++# briefly, then opens under a deadline and raises instead of hanging. Process-wide, like CoreAudio.
++STREAM_CLOSE_TIMEOUT_SECONDS = 3.0
++STREAM_OPEN_TIMEOUT_SECONDS = 5.0
++PENDING_CLOSE_WAIT_SECONDS = 3.0
++
++
++def _join_until(thread: threading.Thread, deadline: float) -> None:
++    """Join *thread* until *deadline* (real monotonic clock) in short steps (Ctrl+C stays live)."""
++    clock = __import__("time")  # real clock even when tests patch this module's ``time``
++    while thread.is_alive() and clock.monotonic() < deadline:
++        thread.join(timeout=0.1)
++
+ 
++def _stop_and_close(stream: Any) -> None:
++    with suppress(Exception):
++        stream.stop()
++    with suppress(Exception):
++        stream.close()
+ 
++
++class _StreamGuard:
++    """Background stream closes still running, and an open that outlived its deadline."""
++
++    def __init__(self) -> None:
++        self._lock = threading.Lock()
++        self._closes: list[threading.Thread] = []
++        self._stuck_open: Optional[threading.Thread] = None
++        self.close_timed_out = False  # some close in this process outlived its timeout
++
++    def track_close(self, thread: threading.Thread) -> None:
++        with self._lock:
++            self._closes = [t for t in self._closes if t.is_alive()] + [thread]
++
++    def _pending_closes(self) -> list[threading.Thread]:
++        with self._lock:
++            self._closes = [t for t in self._closes if t.is_alive()]
++            return list(self._closes)
++
++    def needs_deadline(self) -> bool:
++        return self.close_timed_out or bool(self._pending_closes()) or self._stuck_open is not None
++
++    def open_with_deadline(self, opener: Callable[[], Any], timeout: float) -> Any:
++        """``opener()`` in a worker thread; its stream, its exception, or RuntimeError after *timeout*."""
++        if self._stuck_open is not None and self._stuck_open.is_alive():
++            raise RuntimeError("an earlier attempt to open the microphone is still stuck in the audio driver")
++        self._stuck_open = None
++        pending = self._pending_closes()
++        if pending:
++            logger.info("Waiting up to %.1fs for the previous audio stream to finish closing",
++                        PENDING_CLOSE_WAIT_SECONDS)
++            deadline = __import__("time").monotonic() + PENDING_CLOSE_WAIT_SECONDS
++            for thread in pending:
++                _join_until(thread, deadline)
++            if self._pending_closes():
++                logger.warning("Previous audio stream is still closing; opening a fresh stream anyway")
++        logger.info("Opening a fresh audio input stream (deadline %.1fs)", timeout)
++        outcome: dict[str, Any] = {}
++        outcome_lock = threading.Lock()
++
++        def _run() -> None:
++            try:
++                stream = opener()
++            except BaseException as e:  # health: allow BLE001 -- handed over and re-raised in the caller's thread
++                with outcome_lock:
++                    outcome["error"] = e
++                return
++            with outcome_lock:
++                if not outcome.get("abandoned"):
++                    outcome["stream"] = stream
++                    return
++            logger.info("Audio input stream opened after its deadline; closing it")
++            _stop_and_close(stream)
++
++        worker = threading.Thread(target=_run, daemon=True, name="voice-stream-open")
++        worker.start()
++        _join_until(worker, __import__("time").monotonic() + timeout)
++        with outcome_lock:
++            if "error" in outcome:
++                raise outcome["error"]
++            if "stream" in outcome:
++                return outcome["stream"]
++            outcome["abandoned"] = True
++        self._stuck_open = worker
++        logger.warning("Audio input stream did not open within %.1fs", timeout)
++        raise RuntimeError(f"the microphone did not open within {timeout:.0f}s (the audio driver is "
++                           "still busy with the previous stream); try again, or restart this window "
++                           "if it keeps happening")
++
++
++_STREAM_GUARD = _StreamGuard()
++
++
++def shutdown_recorder_in_background(recorder: Any) -> None:
++    """``recorder.shutdown()`` off-thread (it can block on CoreAudio for the close timeout).
++    Tracked at once, so a Ctrl+B pressed right after waits for this close instead of racing it."""
++    def _run() -> None:
++        with suppress(Exception):
++            recorder.shutdown()
++
++    thread = threading.Thread(target=_run, daemon=True, name="voice-recorder-shutdown")
++    thread.start()
++    _STREAM_GUARD.track_close(thread)
++
++
+ class _RecorderBase:
+     """Lock, recording flag, start time and live RMS shared by both recorder backends."""
+ 
+@@ -806,13 +915,20 @@
+             if self._recording:
+                 self._on_audio_block(np, indata)
+ 
++        if _STREAM_GUARD.needs_deadline():
++            self._stream = _STREAM_GUARD.open_with_deadline(
++                lambda: self._open_input_stream(sd, _callback), STREAM_OPEN_TIMEOUT_SECONDS)
++        else:
++            self._stream = self._open_input_stream(sd, _callback)
++
++    def _open_input_stream(self, sd, callback) -> Any:
+         stream = None
+         for attempt in range(2):
+             try:  # may block on CoreAudio (first call only)
+                 stream = sd.InputStream(samplerate=self._sample_rate, channels=CHANNELS, dtype=DTYPE,
+-                                        callback=_callback)
++                                        callback=callback)
+                 stream.start()
+-                break
++                return stream
+             except Exception as e:
+                 with suppress(Exception):
+                     stream.close()
+@@ -826,7 +942,7 @@
+                         f"Failed to open audio input stream: {e}. "
+                         "Check that a microphone is connected and accessible.") from e
+                 logger.info("Audio input stream start timed out; retrying once")
+-        self._stream = stream
++        return stream
+ 
+     def start(self, on_silence_stop=None) -> None:
+         """Start capturing; *on_silence_stop* is invoked (daemon thread, no args) when
+@@ -853,25 +969,18 @@
+             self._recording = True
+         logger.info("Voice recording started (rate=%d, channels=%d)", self._sample_rate, CHANNELS)
+ 
+-    def _close_stream_with_timeout(self, timeout: float = 3.0) -> None:
++    def _close_stream_with_timeout(self, timeout: Optional[float] = None) -> None:
+         """Close the stream with a timeout to prevent CoreAudio hangs."""
+         if self._stream is None:
+             return
++        timeout = STREAM_CLOSE_TIMEOUT_SECONDS if timeout is None else timeout
+         stream, self._stream = self._stream, None
+-
+-        def _do_close():
+-            with suppress(Exception):
+-                stream.stop()
+-            with suppress(Exception):
+-                stream.close()
+-
+-        t = threading.Thread(target=_do_close, daemon=True)
++        t = threading.Thread(target=_stop_and_close, args=(stream,), daemon=True, name="voice-stream-close")
+         t.start()
+-        clock = __import__("time")  # real clock even when tests patch this module's ``time``
+-        deadline = clock.monotonic() + timeout
+-        while t.is_alive() and clock.monotonic() < deadline:  # short joins keep Ctrl+C responsive
+-            t.join(timeout=0.1)
++        _STREAM_GUARD.track_close(t)  # the next open waits for it rather than racing it
++        _join_until(t, __import__("time").monotonic() + timeout)
+         if t.is_alive():
++            _STREAM_GUARD.close_timed_out = True
+             logger.warning("Audio stream close timed out after %.1fs — forcing ahead", timeout)
+ 
+     def stop(self) -> Optional[str]:
+--- a/hermes_cli/cli_voice_mixin.py
++++ b/hermes_cli/cli_voice_mixin.py
+@@ -60,6 +60,15 @@
+         pass
+ 
+ 
++def _mic_unavailable(error: Exception) -> RuntimeError:
++    """Peter 2026-11-17 (local patch): a mic that cannot start (e.g. the audio driver still stuck
++    closing the previous stream) reads "mic unavailable: <reason>" in the session, which every
++    caller prints, and in the log, instead of Ctrl+B seeming to do nothing."""
++    from cli import logger
++    logger.warning("voice: mic unavailable: %s", error)
++    return RuntimeError(f"mic unavailable: {error}")
++
++
+ class CLIVoiceMixin:
+     """Voice mode (recording, STT, TTS, full-duplex barge-in) and wake-word listener handlers for the interactive CLI"""
+ 
+@@ -101,10 +110,10 @@
+         if self._voice_recorder is None:
+             try:
+                 self._voice_recorder = create_audio_recorder()
+-            except Exception:
++            except Exception as e:
+                 with self._voice_lock:
+                     self._voice_recording = False
+-                raise
++                raise _mic_unavailable(e) from e
+ 
+         # Config-driven silence params, numeric-guarded against YAML scalar corruption.
+         rec = self._voice_recorder
+@@ -130,10 +139,10 @@
+ 
+         try:
+             self._voice_recorder.start(on_silence_stop=_on_silence)
+-        except Exception:
++        except Exception as e:
+             with self._voice_lock:
+                 self._voice_recording = False
+-            raise
++            raise _mic_unavailable(e) from e
+         _label = self._voice_record_key_label()
+         if getattr(self._voice_recorder, "supports_silence_autostop", True):
+             _recording_hint = t("cli.voice.hint_continuous", shortcut=_label)
+@@ -601,12 +610,8 @@
+         self._tts_lease_async(False)
+         # Shut down the persistent audio stream in background
+         if recorder is not None:
+-            def _bg_shutdown(rec=recorder):
+-                try:
+-                    rec.shutdown()
+-                except Exception:
+-                    pass
+-            threading.Thread(target=_bg_shutdown, daemon=True).start()
++            from tools.voice_mode import shutdown_recorder_in_background
++            shutdown_recorder_in_background(recorder)
+             self._voice_recorder = None
+         # Stop any active TTS playback (file player + streaming pipeline)
+         try:
+--- /dev/null
++++ b/tests/tools/test_voice_mic_recovery.py
+@@ -0,0 +1,333 @@
++"""Voice mic recovery after a stuck stream close (Peter 2026-11-17, local patch).
++
++On macOS a CoreAudio close can hang; ``_close_stream_with_timeout`` logs "Audio stream close
++timed out ... forcing ahead" and leaves it running. Seen 2026-11-17 08:34 in Kylie's window: a
++spoken stop phrase (voice off, then re-armed) hit that timeout, and afterwards Ctrl+B did nothing
++and no "Voice recording started" line appeared. The fake driver below behaves like that: a close
++can hang, and while one hangs a new input stream cannot open. The next Ctrl+B must wait for the
++close and record with a fresh recorder and stream, or end in a visible "mic unavailable: <reason>".
++"""
++
++import logging
++import threading
++from types import SimpleNamespace
++from unittest.mock import MagicMock
++
++import pytest
++
++from tests.waiting import wait_until
++
++_HANG_CAP_SECONDS = 30  # a "hung" driver call still returns eventually: a regression fails, not wedges
++
++
++class _FakeNumpy:
++    """Only what AudioRecorder touches outside the audio callback (the test env has no numpy)."""
++
++    @staticmethod
++    def concatenate(frames, axis=0):
++        return _FakeAudio(b"".join(f.tobytes() for f in frames))
++
++
++class _FakeAudio:
++    def __init__(self, data: bytes):
++        self._data = data
++
++    def __len__(self):
++        return len(self._data) // 2  # int16 samples
++
++    def tobytes(self):
++        return self._data
++
++
++class _FakeStream:
++    def __init__(self, sd, callback):
++        self._sd = sd
++        self.callback = callback
++        self.release = threading.Event()  # lets a hung close() finish
++        self.started = False
++        self.closed = False
++        self.opened_on = threading.current_thread()
++
++    def start(self):
++        self.started = True
++
++    def stop(self):
++        pass
++
++    def close(self):
++        if self._sd.hang_close:
++            with self._sd.cond:
++                self._sd.closing += 1
++            self.release.wait(_HANG_CAP_SECONDS)
++            with self._sd.cond:
++                self._sd.closing -= 1
++                self._sd.cond.notify_all()
++        self.closed = True
++
++
++class _FakeSoundDevice:
++    """CoreAudio-like sounddevice: a close can hang, and a new open blocks while one does."""
++
++    def __init__(self):
++        self.cond = threading.Condition()
++        self.closing = 0
++        self.hang_close = False
++        self.streams: list[_FakeStream] = []
++
++    def query_devices(self, *_args, **_kwargs):
++        return {"default_samplerate": 16000}
++
++    def InputStream(self, *, callback, **_kwargs):  # mirrors sounddevice's name
++        with self.cond:
++            self.cond.wait_for(lambda: self.closing == 0, timeout=_HANG_CAP_SECONDS)
++        stream = _FakeStream(self, callback)
++        self.streams.append(stream)
++        return stream
++
++
++@pytest.fixture
++def fake_sd(monkeypatch):
++    import tools.voice_mode as vm
++
++    sd = _FakeSoundDevice()
++    monkeypatch.setattr(vm, "_import_audio", lambda: (sd, _FakeNumpy()))
++    monkeypatch.setattr(vm, "_STREAM_GUARD", vm._StreamGuard())
++    monkeypatch.setattr(vm, "STREAM_CLOSE_TIMEOUT_SECONDS", 0.2)
++    monkeypatch.setattr(vm, "STREAM_OPEN_TIMEOUT_SECONDS", 0.5)
++    monkeypatch.setattr(vm, "PENDING_CLOSE_WAIT_SECONDS", 0.2)
++    yield sd
++    for stream in list(sd.streams):  # let the stuck daemon threads finish
++        stream.release.set()
++
++
++def _messages(caplog, text):
++    return [r for r in caplog.records if text in r.getMessage()]
++
++
++def _started(caplog):
++    return len(_messages(caplog, "Voice recording started"))
++
++
++def _waits(caplog):
++    return len(_messages(caplog, "finish closing"))
++
++
++def _close_timeouts(caplog):
++    return len(_messages(caplog, "Audio stream close timed out"))
++
++
++# ── AudioRecorder ──
++
++def test_start_waits_for_the_stuck_close_then_records(fake_sd, caplog, monkeypatch):
++    from tools.voice_mode import AudioRecorder
++
++    monkeypatch.setattr("tools.voice_mode.PENDING_CLOSE_WAIT_SECONDS", 5.0)
++    caplog.set_level(logging.INFO, logger="tools.voice_mode")
++    first = AudioRecorder()
++    first.start()
++    fake_sd.hang_close = True
++    first.shutdown()
++    assert _close_timeouts(caplog) == 1 and not fake_sd.streams[0].closed
++
++    second = AudioRecorder()
++    errors = []
++    starter = threading.Thread(target=lambda: _record_errors(second.start, errors), daemon=True)
++    starter.start()
++    wait_until(lambda: _waits(caplog) == 1, what="start waiting for the stuck close")
++    assert len(fake_sd.streams) == 1  # no open raced the close
++    fake_sd.streams[0].release.set()  # the driver finishes the old close late
++    starter.join(10)
++
++    assert errors == [] and second.is_recording
++    assert second._stream is fake_sd.streams[1] and fake_sd.streams[1].started
++    assert _started(caplog) == 2
++    second.cancel()
++
++
++def _record_errors(fn, errors):
++    try:
++        fn()
++    except Exception as e:  # surfaced through ``errors`` for the asserting thread
++        errors.append(e)
++
++
++def test_start_raises_when_the_mic_cannot_open(fake_sd, caplog):
++    from tools.voice_mode import AudioRecorder
++
++    caplog.set_level(logging.INFO, logger="tools.voice_mode")
++    old = AudioRecorder()
++    old.start()
++    fake_sd.hang_close = True
++    old.shutdown()
++
++    recorder = AudioRecorder()
++    with pytest.raises(RuntimeError, match="did not open within"):
++        recorder.start()
++    assert not recorder.is_recording and recorder._stream is None
++
++    # A second press while that open is still stuck fails fast, without piling up another open.
++    with pytest.raises(RuntimeError, match="still stuck"):
++        recorder.start()
++
++    # The driver recovers: the late stream is closed, and the next press records again.
++    fake_sd.hang_close = False
++    fake_sd.streams[0].release.set()
++    wait_until(lambda: len(fake_sd.streams) == 2 and fake_sd.streams[1].closed, what="late stream closed")
++    recorder.start()
++    assert recorder.is_recording and recorder._stream is fake_sd.streams[2]
++    assert _started(caplog) == 2  # the first recorder, then this one
++    recorder.cancel()
++
++
++def test_healthy_close_keeps_open_on_calling_thread(fake_sd):
++    """No stuck close: the stream opens inline, exactly as before the patch."""
++    from tools.voice_mode import AudioRecorder
++
++    first = AudioRecorder()
++    first.start()
++    first.shutdown()
++    assert fake_sd.streams[0].closed
++
++    second = AudioRecorder()
++    second.start()
++    assert fake_sd.streams[1].opened_on is threading.current_thread()
++    second.cancel()
++
++
++# ── The CLI (Ctrl+B, stop phrase, re-arm) on the same fake driver ──
++
++class _SpokenFrame:
++    """One captured block: 0.5 s of 16 kHz int16 audio."""
++
++    def tobytes(self):
++        return b"\x10\x27" * 8000
++
++
++def _voice_cli(**overrides):
++    import queue
++
++    from cli import HermesCLI
++
++    cli = HermesCLI.__new__(HermesCLI)
++    state = dict(
++        _voice_lock=threading.Lock(), _voice_mode=False, _voice_tts=False, _voice_recorder=None,
++        _voice_recording=False, _voice_processing=False, _voice_continuous=False,
++        _voice_tts_done=threading.Event(), _voice_tts_stop=None,
++        _voice_barge_capture=threading.Event(), _voice_last_tts_text="", _voice_barge_phase=None,
++        _pending_input=queue.Queue(), _app=None, _attached_images=[],
++        console=SimpleNamespace(width=80), _agent_running=False, _should_exit=False,
++        _clarify_state=None, _sudo_state=None, _approval_state=None,
++        _slash_confirm_state=None, _connection_state=None)
++    state.update(overrides)
++    for key, value in state.items():
++        setattr(cli, key, value)
++    cli._voice_tts_done.set()
++    cli._tts_lease_async = lambda active: None  # no TTS engine in these tests
++    return cli
++
++
++def _ctrl_b(cli):
++    cli._tui_handle_voice_record(SimpleNamespace(app=MagicMock()))
++
++
++def _recording(cli):
++    rec = cli._voice_recorder
++    return cli._voice_recording and rec is not None and rec.is_recording
++
++
++@pytest.fixture
++def cli_env(fake_sd, monkeypatch):
++    """Real mixin + real AudioRecorder; config, requirement checks, beeps and STT faked."""
++    reqs = {"available": True, "audio_available": True, "stt_available": True,
++            "details": "OK", "missing_packages": [], "environment": {}}
++    monkeypatch.setattr("hermes_cli.config.load_config", lambda *a, **k: {
++        "voice": {"beep_enabled": False, "rearm_after_stop": True}, "stt": {}})
++    monkeypatch.setattr("tools.voice_mode.check_voice_requirements", lambda: reqs)
++    monkeypatch.setattr("tools.voice_mode.detect_audio_environment",
++                        lambda: {"available": True, "warnings": [], "notices": []})
++    monkeypatch.setattr("tools.voice_mode.stop_playback", lambda: None)
++    monkeypatch.setattr("tools.voice_mode.transcribe_recording",
++                        lambda path, model=None: {"success": True, "transcript": "stop"})
++    printed = MagicMock()
++    monkeypatch.setattr("cli._cprint", printed)
++    return fake_sd, printed
++
++
++def _printed_text(printed):
++    return "\n".join(str(c.args[0]) for c in printed.call_args_list if c.args)
++
++
++def _say_stop(cli):
++    """The user says the stop phrase: voice turns off, then the re-arm turns it back on."""
++    rec = cli._voice_recorder
++    rec._frames, rec._peak_rms = [_SpokenFrame()], 10000
++    cli._voice_stop_and_transcribe()
++
++
++def test_ctrl_b_after_close_timeout_records_with_a_fresh_recorder(cli_env, caplog, monkeypatch):
++    fake_sd, printed = cli_env
++    monkeypatch.setattr("tools.voice_mode.PENDING_CLOSE_WAIT_SECONDS", 5.0)
++    caplog.set_level(logging.INFO, logger="tools.voice_mode")
++    cli = _voice_cli(_voice_mode=True)
++    _ctrl_b(cli)
++    wait_until(lambda: _recording(cli), what="first recording")
++    old_recorder = cli._voice_recorder
++    fake_sd.hang_close = True
++
++    _say_stop(cli)
++    wait_until(lambda: _close_timeouts(caplog) == 1, what="close timeout")
++    assert cli._voice_mode and cli._voice_recorder is None
++
++    _ctrl_b(cli)
++    wait_until(lambda: _waits(caplog) == 1, what="Ctrl+B waiting for the stuck close")
++    fake_sd.streams[0].release.set()
++    wait_until(lambda: _recording(cli), what="recording after Ctrl+B")
++
++    assert cli._voice_recorder is not old_recorder
++    assert cli._voice_recorder._stream is fake_sd.streams[1]
++    assert _started(caplog) == 2
++    assert "mic unavailable" not in _printed_text(printed)
++    cli._disable_voice_mode()
++
++
++def test_ctrl_b_shows_mic_unavailable_when_the_mic_cannot_open(cli_env):
++    fake_sd, printed = cli_env
++    cli = _voice_cli(_voice_mode=True)
++    _ctrl_b(cli)
++    wait_until(lambda: _recording(cli), what="first recording")
++    fake_sd.hang_close = True
++    _say_stop(cli)  # this close never finishes
++
++    _ctrl_b(cli)
++
++    wait_until(lambda: "mic unavailable" in _printed_text(printed), what="mic unavailable message")
++    assert "mic unavailable: the microphone did not open within" in _printed_text(printed)
++    # Not left "recording": the next Ctrl+B starts again instead of stopping.
++    wait_until(lambda: not cli._voice_recording, what="recording flag cleared")
++    assert cli._voice_mode
++
++
++@pytest.mark.parametrize("close_hangs", [False, True])
++def test_stop_phrase_then_ctrl_b_three_times_without_restart(cli_env, caplog, monkeypatch, close_hangs):
++    fake_sd, printed = cli_env
++    monkeypatch.setattr("tools.voice_mode.PENDING_CLOSE_WAIT_SECONDS", 5.0)
++    caplog.set_level(logging.INFO, logger="tools.voice_mode")
++    fake_sd.hang_close = close_hangs
++    cli = _voice_cli()
++    cli._enable_voice_mode()
++    recorders = []
++    for cycle in range(1, 4):
++        _ctrl_b(cli)
++        if close_hangs and cycle > 1:  # the last stop phrase's close is still stuck
++            wait_until(lambda: _waits(caplog) == cycle - 1, what=f"wait {cycle}")
++            fake_sd.streams[cycle - 2].release.set()
++        wait_until(lambda: _recording(cli), what=f"recording {cycle}")
++        assert cli._voice_recorder not in recorders
++        recorders.append(cli._voice_recorder)
++        _say_stop(cli)
++        assert cli._voice_mode and not cli._voice_recording and cli._voice_recorder is None
++        if close_hangs:
++            wait_until(lambda: _close_timeouts(caplog) == cycle, what=f"close timeout {cycle}")
++    assert _started(caplog) == 3
++    assert len(fake_sd.streams) == 3 and all(s.started for s in fake_sd.streams)
++    assert "mic unavailable" not in _printed_text(printed)

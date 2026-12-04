@@ -1,0 +1,74 @@
+diff --git a/gateway/run_voice.py b/gateway/run_voice.py
+index 447dc431b42..7baae10eef1 100644
+--- a/gateway/run_voice.py
++++ b/gateway/run_voice.py
+@@ -469,6 +469,11 @@ class GatewayVoiceMixin:
+         # adapters (Telegram "important" mode) deliver it. Clone: shared w/ typing-indicator state.
+         thread_meta = dict(self._thread_metadata_for_source(event.source, reply_anchor) or {})
+         thread_meta["notify"] = True
++        # Peter 2026-11-09 (local patch): a Telegram auto-reply is always meant as a voice note. When the
++        # provider made an MP3 (voice_compatible: false, e.g. Jarvis's jenny_only) Telegram's sender would
++        # otherwise route it as a music/audio file; is_voice=True makes the Telegram adapter transcode a
++        # temporary copy to Ogg/Opus and send that as the voice bubble. The original file is untouched.
++        extra = {"is_voice": True} if event.source.platform == Platform.TELEGRAM else {}
+         for path in audio_paths:
+             await send_voice(chat_id=event.source.chat_id, audio_path=path, reply_to=reply_anchor,
+-                             metadata=thread_meta)
++                             metadata=thread_meta, **extra)
+diff --git a/tests/gateway/test_telegram_auto_reply_is_voice_note.py b/tests/gateway/test_telegram_auto_reply_is_voice_note.py
+new file mode 100644
+index 00000000000..fa59f9e98a3
+--- /dev/null
++++ b/tests/gateway/test_telegram_auto_reply_is_voice_note.py
+@@ -0,0 +1,51 @@
++"""Peter 2026-11-09 (local patch): a Telegram auto voice reply goes out as a voice note even when the
++TTS provider made an MP3 (voice_compatible: false, e.g. Jarvis's jenny_only). Other platforms keep
++their old call (no is_voice keyword)."""
++
++import asyncio
++from types import SimpleNamespace
++
++from gateway.config import Platform
++from gateway.platforms.event import MessageEvent, MessageType
++from gateway.run_voice import GatewayVoiceMixin
++from gateway.session import SessionSource
++
++
++class _Runner(GatewayVoiceMixin):
++    def __init__(self, adapter):
++        self._adapter = adapter
++
++    def _delivery_adapter_for(self, source):
++        return self._adapter
++
++    def _get_guild_id(self, event):
++        return None
++
++    def _reply_anchor_for_event(self, event):
++        return None
++
++    def _thread_metadata_for_source(self, source, anchor):
++        return {}
++
++
++def _deliver(platform):
++    calls = []
++
++    async def send_voice(**kwargs):
++        calls.append(kwargs)
++
++    adapter = SimpleNamespace(send_voice=send_voice)
++    source = SessionSource(platform=platform, chat_id="1", user_id="u", chat_type="dm")
++    event = MessageEvent(text="hi", message_type=MessageType.TEXT, source=source)
++    asyncio.run(_Runner(adapter)._deliver_voice_reply(event, ["/tmp/a.mp3"]))
++    return calls
++
++
++def test_telegram_reply_asks_for_a_voice_note():
++    (call,) = _deliver(Platform.TELEGRAM)
++    assert call["is_voice"] is True and call["audio_path"] == "/tmp/a.mp3"
++
++
++def test_other_platforms_are_called_as_before():
++    (call,) = _deliver(Platform.SIGNAL)
++    assert "is_voice" not in call

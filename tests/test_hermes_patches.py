@@ -211,5 +211,63 @@ class CommandLine(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
 
+class RepoCopy(unittest.TestCase):
+    """Portability brief 2026-11-25 (JOB 1 addition): the patch list travels with the repository in docs/hermes-patches
+    and is used only when the backup folder is empty; `apply` never writes into the repository."""
+
+    def setUp(self):
+        self.w = World()
+        self.addCleanup(self.w.close)
+        self.backups = self.w.home / "backups/local-patches"          # the standard place, empty here
+        self.backups.mkdir(parents=True)
+        (self.w.home / "hermes-agent").symlink_to(self.w.root)
+
+    def test_backup_folder_with_a_manifest_wins(self):
+        (self.backups / "manifest.json").write_text((self.w.patches / "manifest.json").read_text())
+        loc = HP.Locations.with_repo_fallback(self.w.home, repo_copy=self.w.patches)
+        self.assertEqual((loc.patches, loc.source), (self.backups, "backup folder"))
+
+    def test_empty_backup_folder_uses_the_repo_copy_and_says_so(self):
+        loc = HP.Locations.with_repo_fallback(self.w.home, repo_copy=self.w.patches)
+        self.assertEqual((loc.patches, loc.backups, loc.source), (self.w.patches, self.backups, "repo copy"))
+        self.assertEqual([s.state for s in HP.status(loc)], [HP.MISSING, HP.MISSING])
+
+    def test_missing_backup_folder_uses_the_repo_copy_too(self):
+        self.backups.rmdir()
+        self.assertEqual(HP.Locations.with_repo_fallback(self.w.home, repo_copy=self.w.patches).source, "repo copy")
+
+    def test_apply_from_the_repo_copy_backs_up_into_the_backup_folder_never_the_repo(self):
+        loc = HP.Locations.with_repo_fallback(self.w.home, repo_copy=self.w.patches)
+        before = sorted(p.name for p in self.w.patches.iterdir())
+        res = HP.apply_missing(loc)
+        self.assertTrue(all(r.ok for r in res), res)
+        self.assertEqual(sorted(p.name for p in self.w.patches.iterdir()), before)     # repo copy untouched
+        saved = {p.name for p in self.backups.glob("pre-apply-*/*.py")}
+        self.assertEqual(saved, {"one.py", "two.py"})
+        self.assertTrue(all(s.state == HP.PRESENT for s in HP.status(loc)))
+
+    def test_the_real_repo_copy_is_complete_and_carries_no_real_chat_number(self):
+        import re
+        patches = HP.load_manifest(HP.Locations(self.w.root, HP.REPO_PATCHES, self.w.home))
+        self.assertEqual(len(patches), 11)
+        for must in ("voice-rearm-after-stop", "terminal-voice-switch", "voice-mic-recovery"):
+            self.assertIn(must, [p.id for p in patches])
+        for p in patches:
+            text = (HP.REPO_PATCHES / p.diff).read_text(encoding="utf-8")
+            self.assertEqual(set(re.findall(r"telegram:(\d{6,})", text)) - {"1000000001"}, set(), p.diff)
+            self.assertEqual(set(re.findall(r'chat_id="(\d{6,})"', text)) - {"1000000001"}, set(), p.diff)
+            self.assertNotIn("/Users/", text, p.diff)
+
+    def test_command_line_reads_the_repo_copy_when_the_backup_folder_is_empty(self):
+        env = {k: v for k, v in os.environ.items() if k != "VOICE_DESK_HERMES_PATCHES"}
+        env.update(VOICE_DESK_HERMES_HOME=str(self.w.home), VOICE_DESK_HERMES_AGENT=str(self.w.root))
+        root = Path(__file__).resolve().parents[1]
+        r = subprocess.run([sys.executable, str(root / "hermes_patches.py"), "check"], capture_output=True, text=True,
+                           env=env)
+        self.assertIn("this repository's copy", r.stdout)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)          # the fake Hermes has none of the 11
+        self.assertEqual(list(self.backups.iterdir()), [])              # check writes nothing
+
+
 if __name__ == "__main__":
     unittest.main()

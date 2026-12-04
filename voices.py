@@ -25,6 +25,7 @@ from typing import NamedTuple, Optional
 
 import agents
 import settings as S
+import voice_copies
 
 _EDGE_VOICE = re.compile(r"^[a-z]{2}-[A-Z]{2}-[A-Za-z]+Neural$")
 
@@ -100,9 +101,10 @@ def resolve(a: Optional[agents.Agent]) -> Voice:
     if is_edge(a.voice):
         return Voice(a.voice, zh, "agents")
     if a.command:                                   # Esther, Jarvis, Simba: their own script, nothing else
-        return Voice(a.voice, zh, "agents", a.command, a.effect)
+        # (or the repository's copy of it, when that agent's switch is on: voice_copies.py, off by default)
+        return Voice(a.voice, zh, "agents", voice_copies.command_for(a.key, a.command), a.effect)
     if agents.is_kokoro(a.voice):                   # any other agent with a Kokoro voice: the shared Kokoro script
-        return Voice(a.voice, zh, "agents", agents.KOKORO_COMMAND)
+        return Voice(a.voice, zh, "agents", voice_copies.command_for(a.key, agents.KOKORO_COMMAND))
     return Voice(a.voice, zh, "agents")             # a name nothing can speak: tts asks Edge for it, then silence
 
 

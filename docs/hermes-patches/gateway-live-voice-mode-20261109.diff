@@ -1,0 +1,237 @@
+diff --git a/gateway/run_inbound.py b/gateway/run_inbound.py
+index 2391ba5941d..2f4dfaa16b8 100644
+--- a/gateway/run_inbound.py
++++ b/gateway/run_inbound.py
+@@ -218,6 +218,7 @@ class GatewayInboundMixin(GatewayInboundHooksMixin, GatewayInboundTranscriptionM
+         # scale-to-zero: only real user-originated inbound stamps the last-inbound clock;
+         # counting internal/system events would keep a genuinely idle gateway awake.
+         self._scale_to_zero_note_real_inbound()
++        self._refresh_voice_modes_if_changed()  # Peter 2026-11-09 (local patch): live Telegram chat voice modes
+         event = await self._hm_pre_gateway_dispatch_hook(event, source)
+         if event is None:
+             return None
+diff --git a/gateway/run_voice.py b/gateway/run_voice.py
+index 447dc431b42..5aa2e7be9cc 100644
+--- a/gateway/run_voice.py
++++ b/gateway/run_voice.py
+@@ -56,7 +56,53 @@ class GatewayVoiceMixin:
+             adapter._voice_input_callback = functools.partial(
+                 self._handle_voice_channel_input, adapter=adapter)
+ 
++    def _voice_mode_file_stamp(self):
++        """Peter 2026-11-09 (local patch): (mtime_ns, size) of ``self._VOICE_MODE_PATH``, None when absent."""
++        try:
++            st = self._VOICE_MODE_PATH.stat()
++        except OSError:
++            return None
++        return (st.st_mtime_ns, st.st_size)
++
++    def _refresh_voice_modes_if_changed(self) -> bool:
++        """Peter 2026-11-09 (local patch): re-read ``gateway_voice_mode.json`` when it changed since the
++        last read, so the Voice Desk panel (or a hand edit) switches a Telegram chat's off / voice_only /
++        all LIVE instead of at the next gateway start. Called per inbound message and before each reply
++        decision: one ``stat`` when nothing changed, no timer, no polling. Reads ONLY ``_VOICE_MODE_PATH``
++        (never a profile's own stray copy). A half-written / broken file keeps the modes in memory.
++        Never raises. Returns True when the in-memory modes were replaced."""
++        try:
++            if "_voice_mode_stamp" not in self.__dict__:  # runner not built by the normal init: leave it alone
++                return False
++            stamp = self._voice_mode_file_stamp()
++            if stamp == self._voice_mode_stamp:
++                return False
++            try:
++                json.loads(self._VOICE_MODE_PATH.read_text(encoding="utf-8-sig"))
++            except FileNotFoundError:
++                pass  # file deleted on purpose: no chat has a mode any more
++            except (ValueError, OSError) as e:
++                self._voice_mode_stamp = stamp
++                logger.warning("gateway_voice_mode.json changed but cannot be read (%s); keeping the voice modes in use", e)
++                return False
++            new = self._load_voice_modes()  # also re-stamps (before reading, so a write in between is seen next time)
++            if new == self._voice_mode:
++                return False
++            self._voice_mode.clear()
++            self._voice_mode.update(new)
++            adapters = [*(getattr(self, "adapters", None) or {}).values(),
++                        *(a for m in (getattr(self, "_profile_adapters", None) or {}).values() for a in (m or {}).values())]
++            for adapter in adapters:
++                with suppress(Exception):
++                    self._sync_voice_mode_state_to_adapter(adapter)
++            logger.info("Voice modes reloaded from %s (%d chat(s))", self._VOICE_MODE_PATH.name, len(new))
++            return True
++        except Exception:
++            logger.debug("voice mode refresh failed", exc_info=True)
++            return False
++
+     def _load_voice_modes(self) -> dict[str, str]:
++        self._voice_mode_stamp = self._voice_mode_file_stamp()  # Peter 2026-11-09 (local patch): see _refresh_voice_modes_if_changed
+         try:
+             data = json.loads(self._VOICE_MODE_PATH.read_text(encoding="utf-8-sig"))
+         except (FileNotFoundError, json.JSONDecodeError, OSError):
+@@ -388,6 +434,7 @@ class GatewayVoiceMixin:
+         if event.source.platform == Platform.LOCAL:
+             return False
+         chat_id = event.source.chat_id
++        self._refresh_voice_modes_if_changed()  # Peter 2026-11-09 (local patch): live chat modes
+         voice_mode = self._voice_mode.get(self._voice_key_for_source(event.source))
+         is_voice_input = event.message_type == MessageType.VOICE
+         adapter = self._delivery_adapter_for(event.source)
+diff --git a/tests/gateway/test_voice_mode_live_reload.py b/tests/gateway/test_voice_mode_live_reload.py
+new file mode 100644
+index 00000000000..5c807e58864
+--- /dev/null
++++ b/tests/gateway/test_voice_mode_live_reload.py
+@@ -0,0 +1,153 @@
++"""Peter 2026-11-09 (local patch): gateway_voice_mode.json is re-read when it changes.
++
++The Voice Desk panel switches a Telegram direct chat off / voice_only / all by rewriting that file;
++the running gateway must pick it up on the next message or reply decision, with no restart.
++These tests build a tiny runner from GatewayVoiceMixin only (no ``gateway.run`` import), against a
++temp folder, so they touch neither the real Hermes home nor Telegram.
++"""
++
++import json
++import os
++from types import SimpleNamespace
++from unittest.mock import MagicMock, patch
++
++from gateway.config import Platform
++from gateway.platforms.event import MessageEvent, MessageType
++from gateway.run_voice import GatewayVoiceMixin
++from gateway.session import SessionSource
++
++KEY = "kylie:telegram:1000000001"
++
++
++class _Runner(GatewayVoiceMixin):
++    def __init__(self, path):
++        self._VOICE_MODE_PATH = path
++        self.adapters = {}
++        self._profile_adapters = {}
++        self._voice_mode = self._load_voice_modes()  # what GatewayRunner's init does
++
++    def _voice_key_for_source(self, source):
++        return f"kylie:{source.platform.value}:{source.chat_id}"
++
++    def _delivery_adapter_for(self, source):
++        return self.adapters.get(source.platform)
++
++
++def _adapter():
++    return SimpleNamespace(platform=Platform.TELEGRAM, _owner_profile="kylie", _auto_tts_default=False,
++                           _auto_tts_enabled_chats=set(), _auto_tts_disabled_chats=set(),
++                           _should_auto_tts_for_chat=lambda chat: False)
++
++
++def _write(path, data):
++    path.write_text(json.dumps(data), encoding="utf-8")
++    st = path.stat()  # a rewrite inside one mtime tick must still count as a change: bump it
++    os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000))
++
++
++def _event(typed=True):
++    source = SessionSource(platform=Platform.TELEGRAM, chat_id="1000000001", user_id="u", chat_type="dm")
++    return MessageEvent(text="hi", message_type=MessageType.TEXT if typed else MessageType.VOICE, source=source)
++
++
++def _runner(tmp_path, data=None):
++    path = tmp_path / "gateway_voice_mode.json"
++    if data is not None:
++        _write(path, data)
++    return _Runner(path), path
++
++
++def _patched():
++    return patch("hermes_cli.config.load_config", return_value={"voice": {"auto_tts": True}})
++
++
++def test_unchanged_file_is_not_read_again(tmp_path):
++    runner, _ = _runner(tmp_path, {KEY: "all"})
++    with patch.object(_Runner, "_load_voice_modes", wraps=runner._load_voice_modes) as spy:
++        assert runner._refresh_voice_modes_if_changed() is False
++        assert runner._refresh_voice_modes_if_changed() is False
++    spy.assert_not_called()
++    assert runner._voice_mode == {KEY: "all"}
++
++
++def test_file_created_after_start_is_picked_up_and_adapter_sets_follow(tmp_path):
++    runner, path = _runner(tmp_path)  # no file at start, like the real gateway today
++    adapter = _adapter()
++    runner.adapters[Platform.TELEGRAM] = adapter
++    assert runner._voice_mode == {}
++    _write(path, {KEY: "off"})
++    with _patched():
++        assert runner._refresh_voice_modes_if_changed() is True
++    assert runner._voice_mode == {KEY: "off"}
++    assert adapter._auto_tts_disabled_chats == {"1000000001"}
++    assert adapter._auto_tts_default is True  # voice.auto_tts is still the fallback for chats with no mode
++    _write(path, {KEY: "all"})
++    with _patched():
++        assert runner._refresh_voice_modes_if_changed() is True
++    assert runner._voice_mode == {KEY: "all"}
++    assert adapter._auto_tts_enabled_chats == {"1000000001"} and adapter._auto_tts_disabled_chats == set()
++
++
++def test_secondary_profile_adapters_are_synced_too(tmp_path):
++    runner, path = _runner(tmp_path)
++    secondary = _adapter()
++    runner._profile_adapters = {"kylie": {Platform.TELEGRAM: secondary}}
++    _write(path, {KEY: "voice_only"})
++    with _patched():
++        runner._refresh_voice_modes_if_changed()
++    assert secondary._auto_tts_enabled_chats == {"1000000001"}
++
++
++def test_broken_file_keeps_the_modes_in_use_and_a_fixed_file_is_read(tmp_path):
++    runner, path = _runner(tmp_path, {KEY: "all"})
++    path.write_text('{"kylie:telegram:1000000001": "of', encoding="utf-8")  # half-written
++    assert runner._refresh_voice_modes_if_changed() is False
++    assert runner._voice_mode == {KEY: "all"}
++    _write(path, {KEY: "off"})
++    with _patched():
++        assert runner._refresh_voice_modes_if_changed() is True
++    assert runner._voice_mode == {KEY: "off"}
++
++
++def test_deleted_file_clears_the_modes(tmp_path):
++    runner, path = _runner(tmp_path, {KEY: "all"})
++    path.unlink()
++    with _patched():
++        assert runner._refresh_voice_modes_if_changed() is True
++    assert runner._voice_mode == {}
++
++
++def test_only_the_gateways_own_file_is_ever_read(tmp_path):
++    """A profile's stray gateway_voice_mode.json (Kylie 'off') must never go live."""
++    stray = tmp_path / "profiles" / "orchestrator"
++    stray.mkdir(parents=True)
++    _write(stray / "gateway_voice_mode.json", {KEY: "off"})
++    runner, _ = _runner(tmp_path)  # the gateway's own file does not exist
++    with _patched():
++        assert runner._refresh_voice_modes_if_changed() is False
++    assert runner._voice_mode == {}
++
++
++def test_runner_not_built_by_the_normal_init_is_left_alone(tmp_path):
++    runner = object.__new__(_Runner)
++    runner._VOICE_MODE_PATH = tmp_path / "gateway_voice_mode.json"
++    runner._voice_mode = {KEY: "all"}
++    assert runner._refresh_voice_modes_if_changed() is False
++    assert runner._voice_mode == {KEY: "all"}
++
++
++def test_reply_decision_follows_the_file_without_a_restart(tmp_path):
++    runner, path = _runner(tmp_path, {KEY: "off"})
++    adapter = _adapter()
++    runner.adapters[Platform.TELEGRAM] = adapter
++    assert runner._should_send_voice_reply(_event(typed=True), "hello", []) is False
++    _write(path, {KEY: "all"})
++    with _patched():
++        assert runner._should_send_voice_reply(_event(typed=True), "hello", []) is True
++    _write(path, {KEY: "voice_only"})
++    with _patched():
++        assert runner._should_send_voice_reply(_event(typed=True), "hello", []) is False  # typed: no voice-back
++        assert runner._should_send_voice_reply(_event(typed=False), "hello", [], already_sent=True) is True
++    _write(path, {KEY: "off"})
++    with _patched():
++        assert runner._should_send_voice_reply(_event(typed=True), "hello", []) is False
