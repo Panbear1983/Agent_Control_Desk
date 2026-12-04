@@ -49,6 +49,16 @@ os.environ.setdefault("VOICE_DESK_EDGE_LIST", str(_bank / "edge_voices.json"))
 os.environ["VOICE_DESK_GEMINI_HOOK"] = str(_tmp / "no-gemini-hook.py")
 os.environ["VOICE_DESK_SPEAK_ANY"] = str(_tmp / "no-speak_any.py")
 
+# A fresh clone has no agents.toml (it is each person's own and not in git; portability brief 2026-11-25, JOB 2). The
+# tests then read agents.example.toml, so they run at all; the tests written against the author's own agents (Kylie,
+# Jarvis, Simba ...) and Hermes profiles cannot pass there and are said to be so in the README's known limits.
+_REPO = Path(__file__).resolve().parents[1]
+if "VOICE_DESK_AGENTS" not in os.environ and not (_REPO / "agents.toml").exists():
+    import sys as _sys
+    os.environ["VOICE_DESK_AGENTS"] = str(_REPO / "agents.example.toml")
+    print("tests: no agents.toml in this folder, so the tests read agents.example.toml (made-up agents). Tests that "
+          "check the author's own agents will fail here.", file=_sys.stderr)
+
 import contextlib  # noqa: E402
 import sys  # noqa: E402
 

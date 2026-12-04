@@ -25,7 +25,7 @@ someone turns its copy on, one agent at a time, with the voice lock open.
 | Peter's local Hermes patches | voice stop/re-arm, the desk's window voice switch, mic recovery, Telegram voice notes, the vaults | `python3 hermes_patches.py check`, then `apply`. When `~/.hermes/backups/local-patches` is empty the repository's copy in `docs/hermes-patches` is used; anything that "does not fit" needs a person (the diff is the recipe) |
 | herdr (`/opt/homebrew/bin/herdr`) and its Hermes plugin | the agents' windows, live voice into a window | install herdr; link `~/.hermes/plugins/herdr-agent-state` into each profile's `plugins/` and `hermes plugins enable herdr-agent-state` |
 | ffmpeg, whisper-server and `~/.local/share/whisper-models/ggml-small.bin` | audio conversion, speech to text | `brew install ffmpeg whisper-cpp`; download the small whisper model into that folder |
-| the desk's Python (`.venv`) | the desk itself | `python3.11 -m venv .venv && .venv/bin/pip install -r requirements.txt` |
+| the desk's Python (`.venv`) | the desk itself | `./acd.sh --setup` offers to make it (uv, else `python3 -m venv`), or by hand: `python3.11 -m venv .venv && .venv/bin/pip install -r requirements.txt` |
 | the desk's voice Python (`~/.voice_desk/voice-env`) | Esther's and Simba's repo copies | `scripts/voices/make_env.sh` (add `--download-model` when no Kokoro model is on the Mac) |
 | Kokoro model files (`kokoro-v1.0.onnx`, `voices-v1.0.bin`) | every local voice (Jarvis, Esther, Simba, Wanna Buffet, Claude) | found in `~/.voice_desk/kokoro` or `~/.local/share/claude-voice`; `make_env.sh --download-model` fetches them |
 | Claude's Kokoro environment (`~/.local/share/claude-voice/venv`) | Jarvis, Wanna Buffet and Claude today | `python3.11 -m venv ~/.local/share/claude-voice/venv` and install `requirements-voice.txt` into it |
@@ -61,4 +61,18 @@ Hermes keeps using them for Telegram.
   compares the file type (and shows both lengths), not the bytes.
 - `gateway-live-voice-mode` no longer fits a clean copy of today's upstream Hermes. Peter's Hermes still has it; after
   an update that drops it, it needs a person.
-- `./acd.sh --setup` (JOB 2) will offer to apply the Hermes patches; it does not exist yet.
+- `./acd.sh --setup` (JOB 2, 2026-12-04) offers to apply the Hermes patches, only when Hermes' own program folder
+  is a git checkout at `~/.hermes/hermes-agent` and at least one missing patch fits cleanly; the answer is no unless
+  you type y.
+
+## Your own list of agents (agents.toml) is not in git
+
+Since JOB 2 (2026-12-04) `agents.toml` is each person's own file: `.gitignore` keeps it out, and the repository ships
+`agents.example.toml` (made-up agents) instead. `./acd.sh --setup` makes a blank `agents.toml` from the example's
+`[shared]` part when there is none, and never changes one that exists. A copy of this Mac's list taken before the
+change is in `~/.voice_desk/backups/agents.toml.before-clone-ready-20261204`; the desk's own backups of every edit are
+in `~/.voice_desk/voice_history_backups/`. On a new Mac, copy your saved `agents.toml` into this folder before
+running setup, and setup leaves it as it is.
+
+A git worktree has no `agents.toml` of its own either: copy the main folder's into it (or set `VOICE_DESK_AGENTS`)
+before running the desk or the tests there.

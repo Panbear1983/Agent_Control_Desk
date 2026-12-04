@@ -230,32 +230,58 @@ Each step is one small Python file:
 
 ## Quick start
 
-You need a Mac (Apple Silicon recommended), [Claude Code](https://claude.com/claude-code)
-installed and logged in, and [Homebrew](https://brew.sh).
+You need a Mac (Apple Silicon recommended), [Homebrew](https://brew.sh), Python 3.11 or newer
+([uv](https://docs.astral.sh/uv/) makes this easy), [Hermes Agent](https://hermes-agent.nousresearch.com/docs) with at
+least one profile, and [herdr](https://herdr.dev) (`brew install herdr`; the agent multiplexer the agents' windows run in).
+[Claude Code](https://claude.com/claude-code) is needed for the Claude voice line.
 
 ```bash
-# 1. tools: local speech recognition + audio conversion
-brew install whisper-cpp ffmpeg
+# 1. clone it where the voice scripts look for it
+mkdir -p ~/GitHub && cd ~/GitHub
+git clone https://github.com/Panbear1983/Agent_Control_Desk.git && cd Agent_Control_Desk
 
-# 2. the speech model (~490 MB, one time)
-mkdir -p ~/.local/share/whisper-models
+# 2. first run: checks the Mac, says what to install, makes a blank desk and its folders,
+#    offers to make the Python environment, then offers to add your first agent
+./acd.sh --setup              # ./acd.sh --setup --check only looks and writes nothing
+
+# 3. add your first agent: open the desk and press n, pick your Hermes profile, its name, what it
+#    answers to and its voice (setup offers to arm the desk so n really writes)
+./acd.sh --armed
+```
+
+What setup makes, and only when it is not there yet: `agents.toml` (your own list of agents, blank, copied from the
+`[shared]` part of `agents.example.toml`), the desk's state folder `~/.voice_desk` and, when you say yes, `.venv`. It
+never changes a file that already exists. `agents.toml` is yours: it is not in git, so a `git pull` never touches it.
+`agents.example.toml` shows every setting with made-up agents; you may also copy it to `agents.toml` and edit it.
+
+For the voice line (talking to the agents) add the speech tools:
+
+```bash
+brew install whisper-cpp ffmpeg
+mkdir -p ~/.local/share/whisper-models          # the speech model (~490 MB, one time)
 curl -L -o ~/.local/share/whisper-models/ggml-small.bin \
   https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin
-
-# 3. the app
-git clone https://github.com/Panbear1983/Agent_Control_Desk.git && cd Agent_Control_Desk
-uv venv .venv --python 3.11          # or: python3.11 -m venv .venv
-uv pip install --python .venv/bin/python -r requirements.txt
-
-# 4. check every stage works (no mic, no window, no Claude tokens)
-.venv/bin/python tests/selftest.py --no-brain
-
-# 5. go
-./start.sh
+.venv/bin/python tests/selftest.py --no-brain   # check every stage (no mic, no window, no Claude tokens)
+./start.sh                                      # go
+.venv/bin/python acd_doctor.py                  # what the voice still needs outside this folder
 ```
 
 The first time it opens, macOS asks whether Terminal may use the microphone. Click
 **Allow**. Wait for "I'm listening" and start talking.
+
+### Known limits, in plain words
+
+- **Hermes and herdr are assumed.** The desk shows and changes Hermes agents and finds their windows through herdr.
+  Without Hermes there is nothing to add; without herdr the desk cannot see or reach the windows.
+- **Only Hermes agents get the full set-up check.** n also adds "another assistant that runs in a terminal" (kind
+  `cli`, like Claude, Gemini or Codex), but no connector fills its column yet.
+- **Some places are fixed.** The voice scripts and hooks look for this folder at `~/GitHub/Agent_Control_Desk` (or
+  set `VOICE_DESK_SPEAK_ANY` / `VOICE_DESK_SPEAK_PY`); the scheduled jobs are named `com.peter.*`.
+- **The Hermes voice patches** (`docs/hermes-patches`) are applied only when they fit your Hermes version cleanly;
+  setup offers them, never forces them. `docs/restore.md` lists everything else outside this folder.
+- **The test suite was written on the author's Mac.** In a fresh clone (no `agents.toml`) the tests read
+  `agents.example.toml`; the tests that check the author's own agents (about 70) and the ones that need its Hermes
+  profiles fail there. `tests/test_firstrun.py` is the one that checks a fresh clone end to end.
 
 ## Add Codex
 
@@ -716,7 +742,9 @@ python3 docs/render_images.py          # PNGs + loop.gif (needs playwright + Pil
 | `stt.py` | whisper-server control and transcript cleanup |
 | `brain.py` | the Claude thread, model / effort switching, spoken status |
 | `tts.py` | read-aloud cleanup, voice choice, playback |
-| `agents.toml` | every agent's names, voices, voice-mode knobs, greetings, end phrases and mic sensitivity |
+| `agents.toml` | every agent's names, voices, voice-mode knobs, greetings, end phrases and mic sensitivity (yours: not in git; `./acd.sh --setup` makes a blank one) |
+| `agents.example.toml` | the same settings with made-up agents, for a new clone |
+| `acd_firstrun.py` | `./acd.sh --setup`: checks the Mac, makes the blank desk and its folders, offers the first agent |
 | `agents.py` | reads `agents.toml` |
 | `voices.py` | which voice speaks for whom (from `agents.toml`) |
 | `voicecfg.py` | `python -m voicecfg check / sync`: keeps the Hermes profiles and Claude's voice file in step |

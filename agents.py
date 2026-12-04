@@ -69,8 +69,18 @@ class Agent:
         return self.target.split(":", 1)[1] if self.target.startswith("hermes:") else None
 
 
+class NoDesk(FileNotFoundError):
+    """There is no agents.toml yet (a fresh clone): said in words, still a FileNotFoundError for every caller."""
+
+
 def load(path: Optional[Path] = None) -> dict:
-    with open(path or PATH, "rb") as fh:
+    p = path or PATH
+    try:
+        fh = open(p, "rb")
+    except FileNotFoundError as exc:
+        raise NoDesk(exc.errno, f"No list of agents at {p}: run ./acd.sh --setup for a blank desk, or copy "
+                                "agents.example.toml to agents.toml", str(p)) from None
+    with fh:
         return tomllib.load(fh)
 
 

@@ -174,10 +174,12 @@ class Paths:
         env = os.environ.get
         return cls(
             profiles=Path(env("HERMES_PROFILES_DIR", HOME / ".hermes/profiles")),
-            agents_toml=Path(env("VOICE_DESK_AGENTS", HOME / "GitHub/Agent_Control_Desk/agents.toml")),
+            # this folder's own agents.toml, the same file agents.PATH reads (portability brief, JOB 2: a clone can
+            # live anywhere; it was ~/GitHub/Agent_Control_Desk/agents.toml until 2026-12-04)
+            agents_toml=Path(env("VOICE_DESK_AGENTS", REPO / "agents.toml")),
             members=Path(env("ACD_TEAM_ROOM_MEMBERS", HOME / "GitHub/Team_Room/members.json")),
             rules=Path(env("ACD_RULES", REPO / "acd_rules.toml")),
-            shortcuts=Path(env("ACD_SHORTCUTS_DIR", HOME / "GitHub/Agent_Control_Desk")),
+            shortcuts=Path(env("ACD_SHORTCUTS_DIR", REPO)),
             gateway_state=Path(env("ACD_GATEWAY_STATE", HOME / ".hermes/gateway_state.json")),
             team_room_code=Path(env("ACD_TEAM_ROOM_CODE", HOME / "GitHub/Team_Room/team_room.py")),
             grid=_grid_default(), lights=_lights_default(), mounts=_mounts_default(),

@@ -1,4 +1,4 @@
-.venv/
+.venv
 __pycache__/
 *.pyc
 *.shortcut
@@ -7,3 +7,5 @@ __pycache__/
 *.bak-*
 *-E
 .worktrees/
+# each person's own list of agents stays on their Mac (portability brief 2026-11-25, JOB 2); agents.example.toml ships
+/agents.toml
