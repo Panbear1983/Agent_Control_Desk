@@ -115,7 +115,7 @@ target = "codex"
 display = "Codex"
 names = ["codex", "code x", "openai codex"]
 voice = "en-GB-RyanNeural"
-voice_zh = "zh-TW-YunJheNeural"
+voice_zh = "zh-CN-YunjianNeural"   # Peter 2026-11-24: YunJhe erased from the system
 
 # Simba (Peter 2026-11-10): a girl cat with a scratchy, smoky witch voice, American accent only, made by Kokoro.
 # English ONLY (Peter 2026-11-10): no Mandarin voice; a line with any Chinese in it stays silent, and the panel
@@ -196,7 +196,7 @@ display = "Wanna Buffet"
 names = ["wanna buffet", "wanna buffett", "wannabuffet", "wana buffet", "wanna buff it", "warren buffett", "warren buffet"]
 voice = "am_santa"                   # Kokoro, local (2026-11-11 Peter: Santa, no Microsoft fallback)
 no_fallback = true                  # Peter 2026-11-11: own voice only, silent if it fails, never Microsoft or the Mac voice
-voice_zh = "zh-TW-YunJheNeural"
+voice_zh = "zh-CN-YunjianNeural"   # Peter 2026-11-24: the default Chinese voice; YunJhe forbidden forever
 speed = 0.92
 auto_tts = true
 silence_duration = 3.0               # Peter 2026-11-17: same as the others
