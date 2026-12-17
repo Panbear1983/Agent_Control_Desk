@@ -171,6 +171,7 @@ class Listener:
         self.clock = clock
         # "Freefall on|off" (Peter 2026-12-17): switches Freefall's Live mode; tests pass a recorder.
         self.freefall = freefall or freefall_switch.switch
+        self._freefall_name_at = -1e9            # when a bare "Freefall." was last heard (a split "Freefall, off")
         self.chime = chime              # turn-taking tones (tests pass a recorder)
         self.panes = pane_api or panes  # the switchboard: find a herdr window, press Ctrl+B in it
         self.reach = reach or voice_reach.Reach()   # "voice reaches": the setting, the home session, a background turn
@@ -393,6 +394,10 @@ class Listener:
         # "Freefall on" / "Freefall off" (Peter 2026-12-17): a command for this listener, asleep or awake, never a
         # turn: the words do not go to any agent (freefall_switch.py).
         on = freefall_switch.phrase(text)
+        if on is None and freefall_switch.bare_off(text) \
+                and self.clock() - self._freefall_name_at <= freefall_switch.SPLIT_SEC:
+            on = False                           # "Freefall." then "Off.": one phrase split by a pause
+        self._freefall_name_at = self.clock() if freefall_switch.bare_name(text) else -1e9
         if on is not None:
             worked, line = self.freefall(on)
             log(f"freefall live {'on' if on else 'off'}: {line}")

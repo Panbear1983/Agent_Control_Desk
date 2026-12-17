@@ -24,14 +24,39 @@ from typing import Optional
 import settings as S
 import stt
 
-# "freefall on", "free fall off", "freefall live on", "turn freefall live mode off please"
-_PHRASE = re.compile(r"^(?:turn\s+)?free\s?fall(?:\s+live(?:\s+mode)?)?\s+(on|off)(?:\s+please)?$")
+# "freefall on", "free fall off", "freefall live on", "turn freefall live mode off please".
+# ON is strict (it starts streaming the mic to Freefall's Live model, so a mis-hearing must not switch it on).
+# OFF is tolerant (Peter 2026-12-17, brief 5): whisper wrote his "Freefall off" as "Free for off.", "We fall off."
+# and "freefall of"; turning Live off by mistake costs nothing.
+_ON = re.compile(r"^(?:turn\s+)?free\s?fall(?:\s+live(?:\s+mode)?)?\s+on(?:\s+please)?$")
+_OFF_WORD = r"(?:free\s?fall|free\s?for|free\s?full|free\s?foul|free\s?far|we\s?fall|three\s?fall|tree\s?fall)"
+_OFF = re.compile(rf"^(?:turn\s+)?{_OFF_WORD}(?:\s+live(?:\s+mode)?)?\s+(?:off|of)(?:\s+please)?$")
 
 
 def phrase(text: str) -> Optional[bool]:
     """True for an "on" phrase, False for "off", None for anything else (a whole-sentence match only)."""
-    m = _PHRASE.match(stt.normalize(text or ""))
-    return None if m is None else m.group(1) == "on"
+    norm = " ".join(stt.normalize((text or "").replace("-", "")).split())
+    if _ON.match(norm):
+        return True
+    if _OFF.match(norm):
+        return False
+    return None
+
+
+# A pause in "Freefall, off." makes the listener hear two sentences: "Freefall." then "Off." (measured 2026-12-17).
+# The bare name is remembered for SPLIT_SEC and a bare "off" right after it counts as the off phrase (never on).
+SPLIT_SEC = 6.0
+_NAME = re.compile(rf"^{_OFF_WORD}(?:\s+live(?:\s+mode)?)?$")
+_BARE_OFF = re.compile(r"^(?:off|of|live off)(?:\s+please)?$")
+
+
+def bare_name(text: str) -> bool:
+    """The utterance is only "Freefall" (or a mis-hearing of it): the first half of a split "Freefall, off"."""
+    return bool(_NAME.match(" ".join(stt.normalize((text or "").replace("-", "")).split())))
+
+
+def bare_off(text: str) -> bool:
+    return bool(_BARE_OFF.match(" ".join(stt.normalize(text or "").split())))
 
 
 def _sockets() -> list[Path]:

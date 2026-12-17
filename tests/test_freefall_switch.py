@@ -37,6 +37,17 @@ class Phrases(unittest.TestCase):
         for heard in ("Freefall off.", "Free fall off", "Freefall live off", "turn free fall off"):
             self.assertIs(F.phrase(heard), False, heard)
 
+    def test_off_is_tolerant_of_how_whisper_hears_it(self):
+        # Peter 2026-12-17 22:55-22:56, Live on: these three were his "Freefall off" and none matched.
+        for heard in ("We fall off.", "Free for off.", "Freefall of", "Freefall, off.", "free-fall off",
+                      "Free full off", "three fall off", "Free for live off please"):
+            self.assertIs(F.phrase(heard), False, heard)
+
+    def test_on_stays_strict(self):
+        for heard in ("We fall on.", "Free for on", "free full on", "Get off.", "fall off", "Freefall offer"):
+            self.assertNotEqual(F.phrase(heard), True, heard)
+        self.assertIsNone(F.phrase("Get off."))
+
     def test_only_the_whole_sentence_counts(self):
         for heard in ("Freefall", "Freefall said it was on", "Hello Kylie, turn freefall on", "is freefall on?",
                       "freefall on and open safari", "Hello Kylie", "", None):
@@ -144,6 +155,25 @@ class Listening(unittest.TestCase):
         lst.follow_until = lst.clock() + 60                    # on an open line with an agent
         self.assertEqual(lst.handle("Freefall live on"), "freefall-on")
         self.assertEqual(self.turns, [])
+
+    def test_a_pause_splits_freefall_off_in_two(self):
+        lst = self.make()
+        self.assertNotEqual(lst.handle("Freefall."), "freefall-off")
+        lst.clock.t += 3
+        self.assertEqual(lst.handle("Off."), "freefall-off")
+        self.assertEqual(self.switched, [False])
+        self.assertEqual(self.turns, [])
+
+    def test_a_late_or_lone_off_is_not_freefall(self):
+        lst = self.make()
+        lst.handle("Freefall.")
+        lst.clock.t += 20
+        self.assertNotEqual(lst.handle("Off."), "freefall-off")
+        self.assertNotEqual(lst.handle("Off."), "freefall-off")
+        lst.handle("Free fall.")
+        lst.clock.t += 1
+        self.assertNotEqual(lst.handle("On."), "freefall-on")   # never on from a split
+        self.assertEqual(self.switched, [])
 
     def test_a_failed_switch_says_so(self):
         lst = self.make(worked=False)
