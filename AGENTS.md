@@ -42,6 +42,11 @@ words). herdr's Hermes plugin is enabled in all five profiles (symlink in <profi
 LOCAL PATCH in ~/.hermes/hermes-agent/hermes_cli/cli_voice_mixin.py (`_voice_speak_response_async`)
 skips that while ~/.voice_desk/live_turn is fresh. A Hermes update can overwrite it: re-apply.
 
+Freefall by voice (Peter 2026-12-17): "Freefall on" / "Freefall off" (also "free fall live on/off") switch the
+separate Freefall app's Live mode through its owner-only control socket (`freefall_switch.py`, op `live`). The
+phrase is handled in `Listener.handle` before any routing, asleep or awake, and never reaches an agent.
+`tests/test_freefall_switch.py` is offline (a stand-in socket).
+
 Standing rules:
 - Peter never types in the window and never presses record or play. Keep it that way.
 - Settings are a handful of presets in `settings.py`, not a config page.

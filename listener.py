@@ -56,6 +56,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 import settings as S
+import freefall_switch
 import panes
 import service
 import speechq
@@ -165,8 +166,11 @@ class Listener:
                  clock: Callable[[], float] = time.monotonic,
                  chime: Callable[[str], None] = tts.chime,
                  pane_api=None, room: Optional[RoomBrain] = None,
-                 reach: Optional[voice_reach.Reach] = None) -> None:
+                 reach: Optional[voice_reach.Reach] = None,
+                 freefall: Optional[Callable[[bool], tuple[bool, str]]] = None) -> None:
         self.clock = clock
+        # "Freefall on|off" (Peter 2026-12-17): switches Freefall's Live mode; tests pass a recorder.
+        self.freefall = freefall or freefall_switch.switch
         self.chime = chime              # turn-taking tones (tests pass a recorder)
         self.panes = pane_api or panes  # the switchboard: find a herdr window, press Ctrl+B in it
         self.reach = reach or voice_reach.Reach()   # "voice reaches": the setting, the home session, a background turn
@@ -385,6 +389,15 @@ class Listener:
             self.speak("Muted. Say unmute when you want me back.", after="muted")
             log("muted by voice")
             return "muted"
+
+        # "Freefall on" / "Freefall off" (Peter 2026-12-17): a command for this listener, asleep or awake, never a
+        # turn: the words do not go to any agent (freefall_switch.py).
+        on = freefall_switch.phrase(text)
+        if on is not None:
+            worked, line = self.freefall(on)
+            log(f"freefall live {'on' if on else 'off'}: {line}")
+            self.speak(line, after=self._rest_state())
+            return f"freefall-{'on' if on else 'off'}" if worked else "freefall-failed"
 
         room = self._room_heard(text)            # "hello team room ..." / "team room continue|stop"
         if room is not None:

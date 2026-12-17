@@ -255,6 +255,12 @@ MUTE_WORDS = {"mute", "mute yourself", "mute the mic", "mute microphone", "mute 
 UNMUTE_WORDS = {"unmute", "un mute", "unmute yourself", "unmute please", "unmuted", "on mute", "on mude",
                 "done mute", "done mewed", "listen again", "start listening", "you can listen", "取消靜音", "取消静音"}
 
+# Freefall's Live mode by voice (Peter 2026-12-17): "Freefall on" / "Freefall off" (freefall_switch.py). The
+# listener finds the newest control socket in FREEFALL_DIR; VOICE_DESK_FREEFALL_SOCK names one instead.
+FREEFALL_DIR = os.environ.get("VOICE_DESK_FREEFALL_DIR", str(Path.home() / ".freefall"))
+FREEFALL_CONTROL_SOCK = os.environ.get("VOICE_DESK_FREEFALL_SOCK", "")
+FREEFALL_TIMEOUT_SEC = 15      # the app's Live switch answers within ~10 s (Freefall waits for its Live session)
+
 # ---- phone receiver ------------------------------------------------------------------
 RECEIVER_HOST = os.environ.get("VOICE_DESK_RECEIVER_HOST", "0.0.0.0")   # Tailscale + LAN; token-protected
 RECEIVER_PORT = int(os.environ.get("VOICE_DESK_RECEIVER_PORT", "8765"))
