@@ -14,8 +14,9 @@
 # a dry run first, and only an armed desk writes.
 #
 # sync writes into ~/.hermes/profiles/<profile>/config.yaml: model.provider, model.default,
-# agent.reasoning_effort, fallback_providers and (when an agent has them here) delegation.provider/model and
-# auxiliary.vision.provider/model. Only those lines change; every comment and every other setting stays.
+# agent.reasoning_effort, fallback_providers, model_aliases.<name>.provider/model ([aliases] below) and (when an agent
+# has them here) delegation.provider/model and auxiliary.vision.provider/model. Only those lines change; every comment
+# and every other setting stays.
 # A dated backup goes to ~/.hermes/profile-backups/<date>-modelcfg/ first. Nothing is restarted: new chats and
 # job cards use a new model at once, open terminal chats keep the old one until a fresh chat is started.
 # A sync that would leave a split agent with no live main model, no live picture reading or helpers, or no backup at
@@ -41,6 +42,8 @@
 #   delegation_spares, vision_spares    (split) what replaces a marked-out helper / vision model, first one that is
 #                                       not marked out wins; left out = the agent's ladder (vision: without NVIDIA).
 #                                       Each needs at least one model on another service than its own.
+#   aliases   this agent's own model_aliases on top of [aliases]: { name = { provider = "...", model = "..." } }, or
+#             name = false = that alias is not managed for this agent (left as the profile has it, or absent)
 #
 # A mark (throttle word) is a service (anthropic, antigravity, openai-codex, nvidia, ...), a model family (claude,
 # gemini, gpt, nemotron) or one family on one service, e.g. "antigravity:claude" (Antigravity's Claude allowance only).
@@ -54,11 +57,29 @@ ag_gemini = { provider = "antigravity-subscription-directsdk", model = "gemini-h
 codex = { provider = "openai-codex", model = "gpt-5.4-mini" }                                  # rung 3
 nvidia = { provider = "nvidia", model = "nvidia/nemotron-3.5-lightning-30b-a3b" }              # rung 4
 
+# model_aliases: the short names a chat can switch to (/model agy-pro), in every agent listed below unless the agent
+# says otherwise (its own `aliases`). Only the target changes on a sync; an alias a profile has that is not named
+# here is left as it is. A mark-out never moves an alias.
+# 2026-12-29 (card t_bdf57900, Jarvis): the aliases still named Gemini 3.8 Flash and Gemini 4 Argon, both gone since
+# agy 1.6.5. Flash-like or default (antigravity, agy, agy-flash) -> Gemini Helium; agy-pro (Argon in Builder, Flash
+# elsewhere) -> Gemini Neon, the stronger Gemini. The Claude ones were right already.
+[aliases]
+antigravity = { provider = "antigravity-subscription-directsdk", model = "gemini-helium" }
+agy = { provider = "antigravity-subscription-directsdk", model = "gemini-helium" }
+agy-flash = { provider = "antigravity-subscription-directsdk", model = "gemini-helium" }
+agy-pro = { provider = "antigravity-subscription-directsdk", model = "gemini-4-neon" }
+agy-claude = { provider = "antigravity-subscription-directsdk", model = "claude-sonnet-5-5" }
+agy-opus = { provider = "antigravity-subscription-directsdk", model = "claude-opus-5-5" }
+
 [agents.orchestrator]          # Jarvis
 mode = "linear"
 # as the live profile has it (found 2026-12-29: Opus 5.5 primary); recorded here so a sync never changes it
 model = { provider = "anthropic", model = "claude-opus-5-5" }
 effort = "medium"
+# Jarvis' own extra aliases, as the live profile has them on 2026-12-29 (ChatGPT and Copilot by name)
+aliases.gpt = { provider = "openai-codex", model = "gpt-6.1-sol" }
+aliases.chatgpt = { provider = "openai-codex", model = "gpt-6.1-sol" }
+aliases.copilot = { provider = "copilot", model = "claude-sonnet-5.5" }
 
 [agents.builder]
 mode = "linear"
@@ -113,3 +134,6 @@ effort = "low"
 ag_claude = false
 ag_gemini = "gemini-4-neon"
 order = ["ag_gemini", "codex", "nvidia"]
+# Gamer's aliases: agy and agy-flash (were Gemini Carbon Medium) -> Helium, agy-pro (was Gemini Neon Medium) -> Neon,
+# as the standard set has them. It has no Claude alias and none is added; nor the long `antigravity` one.
+aliases = { antigravity = false, agy-claude = false, agy-opus = false }

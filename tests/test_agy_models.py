@@ -80,6 +80,9 @@ def desk_antigravity_names() -> dict[str, str]:
                         *plan.ladder, *(("spare", s) for s in plan.delegation_spares + plan.vision_spares)]:
             if c is not None and c.provider == AGY:
                 out[c.model] = f"models.toml [agents.{prof}] {what}"
+        for name, c in plan.aliases.items():
+            if c.provider == AGY:
+                out[c.model] = f"models.toml [agents.{prof}] alias {name}"
     return out
 
 

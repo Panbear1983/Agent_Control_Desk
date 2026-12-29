@@ -861,5 +861,194 @@ class TestDeskControl(unittest.TestCase):
                 self.assertEqual((svc, model) in listed, rec["want"], key)
 
 
+# ---- model_aliases (card t_bdf57900) ---------------------------------------------------------------------------------
+# The aliases still pointed at names agy 1.6.5 had dropped, and the desk did not manage them at all.
+ALIAS_BP = BLUEPRINT.replace("\n[agents.assistant]\n", '''aliases = { agy = false, agy-pro = false, agy-claude = false }
+
+[agents.assistant]
+''') + f'''
+[aliases]
+agy = {{ provider = "{AGY}", model = "gemini-helium" }}
+agy-pro = {{ provider = "{AGY}", model = "gemini-4-neon" }}
+agy-claude = {{ provider = "{AGY}", model = "claude-sonnet-5-5" }}
+'''
+ALIAS_BP_KYLIE_FLASH = ALIAS_BP.replace('effort = "medium"\ndelegation =', 'effort = "medium"\n'
+                                        f'aliases.agy-flash = {{ provider = "{AGY}", model = "gemini-helium" }}\n'
+                                        'delegation =')
+
+ALIASED = ASSISTANT.replace(f'''model_aliases:
+  agy-claude:
+    provider: {AGY}
+    model: claude-sonnet-5-5
+''', f'''model_aliases:
+  # Peter's note inside the aliases: must survive
+  agy:
+    provider: {AGY}
+    model: gemini-3.8-flash   # the quick one
+  agy-claude:
+    provider: {AGY}
+    model: claude-sonnet-5-5
+  agy-pro:
+    model: gemini-4-argon
+    provider: {AGY}
+  gpt:
+    model: gpt-6.1-sol
+    provider: openai-codex
+''')
+
+
+class TestAliases(unittest.TestCase):
+    def world(self, bp: str = ALIAS_BP, assistant: str = ALIASED) -> World:
+        return World(blueprint=bp, files={"orchestrator": ORCHESTRATOR, "assistant": assistant, "simba": SIMBA})
+
+    def test_parse_standard_set_agent_override_and_off(self):
+        bp = M.parse(__import__("tomllib").loads(ALIAS_BP_KYLIE_FLASH))
+        self.assertEqual({k: c.pair() for k, c in bp.aliases.items()},
+                         {"agy": (AGY, "gemini-helium"), "agy-pro": (AGY, "gemini-4-neon"),
+                          "agy-claude": (AGY, "claude-sonnet-5-5")})
+        self.assertEqual(bp.agents["orchestrator"].aliases, {})                     # all three left out (false)
+        self.assertEqual(list(bp.agents["assistant"].aliases),
+                         ["agy", "agy-pro", "agy-claude", "agy-flash"])
+        self.assertEqual(bp.agents["simba"].aliases["agy"].pair(), (AGY, "gemini-helium"))
+
+    def test_bad_alias_tables_are_refused(self):
+        def bad(text: str, words: str):
+            with self.assertRaises(M.BlueprintError) as cm:
+                M.parse(__import__("tomllib").loads(text))
+            self.assertIn(words, str(cm.exception))
+        bad(ALIAS_BP + f'"agy.pro" = {{ provider = "{AGY}", model = "gemini-4-neon" }}\n', "alias name")
+        bad(ALIAS_BP + 'agy-flash = "gemini-helium"\n', "expected { provider")
+        bad(ALIAS_BP + "agy-flash = false\n", "expected { provider")     # false only in an agent's own table
+        bad(BLUEPRINT + '\naliases = "agy"\n', "must be a table of aliases")
+
+    def test_alias_targets_are_not_throttle_words_and_no_mark_moves_them(self):
+        bp = M.parse(__import__("tomllib").loads(ALIAS_BP + 'gpt = { provider = "copilot", model = "x" }\n'))
+        self.assertNotIn("copilot", bp.providers())
+        w = M.effective(bp.agents["assistant"], {"gemini", AGY})
+        self.assertTrue(w.hits)                                                     # the mark moved her models ...
+        self.assertEqual(w.aliases["agy"].pair(), (AGY, "gemini-helium"))           # ... but never an alias
+
+    def test_check_reports_each_alias_target_that_differs(self):
+        w = self.world()
+        code, out = w.run("check")
+        self.assertEqual(code, 1, out)
+        self.assertIn("Kylie (assistant)  model_aliases.agy.model (line 20): is 'gemini-3.8-flash', "
+                      "models.toml says 'gemini-helium'", out)
+        self.assertIn("model_aliases.agy-pro.model (line 25): is 'gemini-4-argon', models.toml says 'gemini-4-neon'",
+                      out)
+        self.assertIn("2 differences", out)                       # the providers and agy-claude match; gpt not managed
+        self.assertNotIn("gpt", out)
+        self.assertNotIn("(orchestrator)", out)                   # its aliases are all left out: nothing to say
+
+    def test_sync_apply_rewrites_only_the_alias_targets(self):
+        w = self.world()
+        old = w.text("assistant")
+        code, out = w.run("sync", "--dry-run")
+        self.assertEqual(code, 0, out)
+        self.assertIn("-    model: gemini-3.8-flash   # the quick one", out)
+        self.assertIn("+    model: gemini-helium   # the quick one", out)
+        self.assertEqual(w.text("assistant"), old)                                  # a dry run writes nothing
+        done, errors = M.apply(w.report(), w.backups, line_loader)
+        self.assertEqual(errors, [])
+        self.assertEqual(len(done), 1)
+        new = w.text("assistant")
+        self.assertEqual((w.backups / "assistant-config.yaml").read_text(encoding="utf-8"), old)
+        changed = [ln for ln in difflib_lines(old, new) if ln[:1] in "+-"]
+        self.assertEqual(changed, ["-    model: gemini-3.8-flash   # the quick one",
+                                   "+    model: gemini-helium   # the quick one",
+                                   "-    model: gemini-4-argon",
+                                   "+    model: gemini-4-neon"])
+        self.assertIn("  # Peter's note inside the aliases: must survive\n", new)
+        self.assertIn("  gpt:\n    model: gpt-6.1-sol\n    provider: openai-codex\n", new)  # not managed: untouched
+        self.assertEqual(w.text("orchestrator"), ORCHESTRATOR)
+        data = line_loader(w.cfg("assistant"))
+        self.assertEqual(data["model_aliases"]["agy-pro"], {"model": "gemini-4-neon", "provider": AGY})
+        self.assertEqual(M.drift(w.report().items), [])
+        self.assertEqual(w.run("check")[0], 0)
+
+    def test_a_missing_alias_is_added_whole_and_a_missing_block_is_a_problem(self):
+        w = self.world(ALIAS_BP_KYLIE_FLASH)
+        done, errors = M.apply(w.report(), w.backups, line_loader)
+        self.assertEqual(errors, [])
+        self.assertIn(f"model_aliases:\n  agy-flash:\n    provider: {AGY}\n    model: gemini-helium\n"
+                      "  # Peter's note inside the aliases: must survive\n", w.text("assistant"))
+        self.assertEqual(M.drift(w.report().items), [])
+        w2 = self.world(ALIAS_BP_KYLIE_FLASH, assistant=ASSISTANT.replace(
+            f"model_aliases:\n  agy-claude:\n    provider: {AGY}\n    model: claude-sonnet-5-5\n", ""))
+        probs = [i for i in M.drift(w2.report().items) if i.profile == "assistant"]
+        self.assertTrue(probs)
+        self.assertTrue(all(i.problem == "no `model_aliases:` block to put it in" for i in probs), probs)
+        code, out = w2.run("sync", "--apply")
+        self.assertEqual(code, 1, out)
+        self.assertIn("no `model_aliases:` block", out)
+
+    def test_an_alias_only_sync_tells_the_watcher_nothing(self):
+        """The desk's watcher follows model, effort and backups only; an alias line it does not know must not be
+        put in its history (its look() reads every key there as model/effort/backup)."""
+        import dataclasses
+        import os
+        from unittest import mock
+
+        import acd_watch as W
+        w = self.world()
+        rep = w.report()
+        self.assertEqual(M.accept_entries(rep, ["assistant"], "t", "(test)"), [])
+        state = w.root / "acd"
+        paths = dataclasses.replace(E.EditPaths.default(), state=state, profiles=w.profiles)
+        with mock.patch.dict(os.environ, {"ACD_STATE": str(state)}):
+            code, out = w.run("sync", "--apply")
+        self.assertEqual(code, 0, out)
+        self.assertIn("its history is left as it is", out)
+        self.assertEqual(E.read_history(paths), [])
+        self.assertEqual(W.look(paths), [])
+
+    def test_status_names_the_aliases(self):
+        code, out = self.world().run("status")
+        self.assertIn("aliases   agy: Gemini Helium via Antigravity; agy-pro: ", out)
+
+    @unittest.skipUnless(voicecfg.HERMES_PY.exists(), "Hermes is not installed on this machine")
+    def test_read_back_with_hermes_own_parser(self):
+        w = self.world(ALIAS_BP_KYLIE_FLASH)
+        done, errors = M.apply(w.report(), w.backups, M.default_loader())
+        self.assertEqual(errors, [])
+        data = voicecfg.hermes_readback(w.cfg("assistant"))
+        self.assertEqual(data["model_aliases"]["agy"], {"provider": AGY, "model": "gemini-helium"})
+        self.assertEqual(data["model_aliases"]["agy-flash"], {"provider": AGY, "model": "gemini-helium"})
+        self.assertEqual(data["model_aliases"]["agy-pro"], {"model": "gemini-4-neon", "provider": AGY})
+        self.assertEqual(data["model_aliases"]["gpt"], {"model": "gpt-6.1-sol", "provider": "openai-codex"})
+
+
+class TestRepoAliases(unittest.TestCase):
+    def setUp(self):
+        self.bp = M.load(M.REPO / "models.toml")
+
+    def test_jarviss_mapping_flash_and_default_to_helium_pro_to_neon(self):
+        for prof in ("orchestrator", "builder", "assistant", "tax_angel_esther", "wanna-buffet", "gamer"):
+            al = self.bp.agents[prof].aliases
+            for name in ("agy", "agy-flash"):
+                self.assertEqual(al[name].pair(), (AGY, "gemini-helium"), (prof, name))
+            self.assertEqual(al["agy-pro"].pair(), (AGY, "gemini-4-neon"), prof)
+            if prof != "gamer":
+                self.assertEqual(al["antigravity"].pair(), (AGY, "gemini-helium"), prof)
+                self.assertEqual(al["agy-claude"].pair(), (AGY, "claude-sonnet-5-5"), prof)
+                self.assertEqual(al["agy-opus"].pair(), (AGY, "claude-opus-5-5"), prof)
+
+    def test_gamer_has_no_claude_alias(self):
+        al = self.bp.agents["gamer"].aliases
+        self.assertEqual(sorted(al), ["agy", "agy-flash", "agy-pro"])
+        self.assertFalse(any(M.family(c.model) == "claude" for c in al.values()))
+
+    def test_no_alias_names_a_retired_model(self):
+        for prof, plan in self.bp.agents.items():
+            for name, c in plan.aliases.items():
+                self.assertNotIn(c.model, ("gemini-3.8-flash", "gemini-4-argon", "gemini-4-carbon-medium",
+                                           "gemini-4-neon-medium"), (prof, name))
+
+
+def difflib_lines(old: str, new: str) -> list[str]:
+    import difflib
+    return [ln.rstrip("\n") for ln in difflib.unified_diff(old.splitlines(keepends=True), new.splitlines(keepends=True),
+                                                            n=0) if not ln.startswith(("---", "+++", "@@"))]
+
 if __name__ == "__main__":
     unittest.main()

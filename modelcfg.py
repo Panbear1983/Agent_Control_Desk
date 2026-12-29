@@ -20,6 +20,12 @@ Two fallback types (models.toml explains every key):
 The desk (acd.py, key o) calls desk_view() to show each agent's type and the marks, preview_mark() for the dry run
 and apply_mark() to record the mark and write the profiles through apply() below.
 
+model_aliases (card t_bdf57900, 2026-12-29): the short names a chat switches to (/model agy-pro) are owned here too.
+models.toml [aliases] is the standard set and [agents.x] aliases overrides one or leaves it out (false). check reports
+an alias whose provider or model differs; sync rewrites just those two lines (or adds an alias that is missing). An
+alias a profile has that models.toml does not name is left as it is. A mark never moves an alias, and the desk's
+watcher does not follow aliases, so a sync that changes only aliases records nothing in its history.
+
 The same safety as voicecfg (and acd_edit, whose backups-list writer is reused): only the managed lines change and
 every comment stays; the file must read through Hermes' own parser before it is touched; a dated backup goes to
 ~/.hermes/profile-backups/<date>-modelcfg/; the write is atomic; the file is read back with Hermes' own parser and
@@ -33,6 +39,7 @@ import datetime as _dt
 import difflib
 import json
 import os
+import re
 import shutil
 import sys
 import tomllib
@@ -63,8 +70,10 @@ FAMILIES = ("claude", "gemini", "gpt", "nemotron")
 ALIASES = {"antigravity": D.AGY, "agy": D.AGY, "codex": "openai-codex", "chatgpt": "openai-codex",
            "openai": "openai-codex", "claude-sub": "anthropic"}
 AGENT_KEYS = {"mode", "model", "effort", "order", "delegation", "vision", "delegation_spares", "vision_spares",
-              "note", *RUNGS}
+              "aliases", "note", *RUNGS}
 LIST_KEY = "fallback_providers"
+ALIAS_KEY = "model_aliases"                             # the short names a chat switches to (/model agy-pro)
+ALIAS_NAME = re.compile(r"[A-Za-z0-9_-]+")              # no dots: one alias must stay one step of a dotted key path
 NOTE_WORDS = "backups set from models.toml (modelcfg)"
 NEEDS = ("Nothing was restarted. Hermes reads the model and backups for each new chat: new chats and job cards use "
          "them at once, Telegram on its next message; open terminal chats keep the old model until a fresh chat is "
@@ -102,14 +111,18 @@ class Plan:
     vision: Optional[Choice] = None
     delegation_spares: list[Choice] = field(default_factory=list)
     vision_spares: list[Choice] = field(default_factory=list)
+    aliases: dict[str, Choice] = field(default_factory=dict)    # model_aliases name -> target ([aliases] + its own)
 
 
 @dataclass
 class Blueprint:
     ladder: dict[str, Choice]
     agents: dict[str, Plan]
+    aliases: dict[str, Choice] = field(default_factory=dict)    # the standard [aliases] table
 
     def providers(self) -> set[str]:
+        """The services the agents run on (what a mark can name). Alias targets are left out: an alias is only a
+        name a chat can switch to, nothing a mark moves."""
         out = {c.provider for c in self.ladder.values()}
         for p in self.agents.values():
             out |= {p.main.provider} | {c.provider for _, c in p.ladder}
@@ -132,6 +145,18 @@ def _rung_choice(c: Choice, rung: str, where: str) -> Choice:
     return c
 
 
+def _aliases(v: Any, where: str, allow_off: bool) -> dict[str, Optional[Choice]]:
+    """An aliases table: name -> { provider, model }, or (an agent's own table only) false = not managed for it."""
+    if not isinstance(v, dict):
+        raise BlueprintError(f"models.toml {where} must be a table of aliases")
+    out: dict[str, Optional[Choice]] = {}
+    for name, c in v.items():
+        if not ALIAS_NAME.fullmatch(name):
+            raise BlueprintError(f"models.toml {where}: alias name {name!r} may hold only letters, digits, - and _")
+        out[name] = None if (c is False and allow_off) else _choice(c, f"{where} {name}")
+    return out
+
+
 def parse(data: dict) -> Blueprint:
     lad = data.get("ladder")
     if not isinstance(lad, dict):
@@ -139,6 +164,7 @@ def parse(data: dict) -> Blueprint:
     if set(lad) != set(RUNGS):
         raise BlueprintError(f"models.toml [ladder] must name exactly the rungs {', '.join(RUNGS)}")
     base = {k: _rung_choice(_choice(lad[k], f"[ladder] {k}"), k, f"[ladder] {k}") for k in RUNGS}
+    std = {k: c for k, c in _aliases(data.get("aliases", {}), "[aliases]", False).items() if c is not None}
     plans: dict[str, Plan] = {}
     for prof, a in (data.get("agents") or {}).items():
         where = f"[agents.{prof}]"
@@ -175,9 +201,11 @@ def parse(data: dict) -> Blueprint:
                 raise BlueprintError(f"models.toml {where}: {key} must be a list")
             return [_choice(v, f"{where} {key}[{n}]") for n, v in enumerate(a[key])]
 
+        own = _aliases(a.get("aliases", {}), f"{where} aliases", True)
         one = Plan(prof, mode, main, effort, ladder, deleg, vision,
                    spares("delegation_spares", [c for _, c in ladder]),
-                   spares("vision_spares", [c for k, c in ladder if k != "nvidia"]))
+                   spares("vision_spares", [c for k, c in ladder if k != "nvidia"]),
+                   {k: c for k, c in {**std, **own}.items() if c is not None})
         if mode == "split":
             # one service marked out must never leave the helpers or picture reading with nothing: each of them needs
             # a spare on a service other than its own (Kylie 2026-11-27, review round 1)
@@ -188,7 +216,7 @@ def parse(data: dict) -> Blueprint:
                                          f"other than {c.provider}, so one service marked out never leaves "
                                          f"{what} with nothing")
         plans[prof] = one
-    return Blueprint(base, plans)
+    return Blueprint(base, plans, std)
 
 
 def load(path: Optional[Path] = None) -> Blueprint:
@@ -273,6 +301,7 @@ class Want:
     notes: list[str] = field(default_factory=list)
     stranded: list[str] = field(default_factory=list)   # split: "helpers" / "picture reading" with no live model left
     main_dead: bool = False                             # split: the main model is marked out and so is every rung
+    aliases: dict[str, Choice] = field(default_factory=dict)    # model_aliases as models.toml has them (no mark moves)
 
     @property
     def kind(self) -> str:
@@ -312,7 +341,7 @@ def effective(plan: Plan, throttled: set[str]) -> Want:
     throttled = {canon(w) for w in throttled}           # aliases ("Antigravity", "codex") in their one written form
     if plan.mode == "linear" or not throttled:
         return Want(plan.profile, plan.mode, plan.main, plan.effort, [c for c in rungs if c != plan.main],
-                    plan.delegation, plan.vision)
+                    plan.delegation, plan.vision, aliases=dict(plan.aliases))
     hits: list[str] = []
     notes: list[str] = []
     stranded: list[str] = []
@@ -357,7 +386,8 @@ def effective(plan: Plan, throttled: set[str]) -> Want:
 
     deleg = reroute(plan.delegation, plan.delegation_spares, "helpers (delegation)")
     vision = reroute(plan.vision, plan.vision_spares, "picture reading (auxiliary.vision)")
-    return Want(plan.profile, plan.mode, main, plan.effort, fallback, deleg, vision, hits, notes, stranded, main_dead)
+    return Want(plan.profile, plan.mode, main, plan.effort, fallback, deleg, vision, hits, notes, stranded, main_dead,
+                dict(plan.aliases))
 
 
 def wants(w: Want) -> list[tuple[str, Any]]:
@@ -370,6 +400,8 @@ def wants(w: Want) -> list[tuple[str, Any]]:
         out += [("delegation.provider", w.delegation.provider), ("delegation.model", w.delegation.model)]
     if w.vision:
         out += [("auxiliary.vision.provider", w.vision.provider), ("auxiliary.vision.model", w.vision.model)]
+    for name, c in w.aliases.items():
+        out += [(f"{ALIAS_KEY}.{name}.provider", c.provider), (f"{ALIAS_KEY}.{name}.model", c.model)]
     return out
 
 
@@ -385,6 +417,7 @@ class Item:
     line: Optional[int] = None       # 0-based line holding it (None = missing)
     insert_after: Optional[int] = None
     insert_indent: int = 0
+    block: str = ""                  # a whole new alias (model_aliases.<name>: and both its lines), put at insert_after
     problem: str = ""                # set when the key can be neither read nor placed
 
 
@@ -439,6 +472,20 @@ def _items(profile: str, label: str, path: Path, w: Want) -> list[Item]:
             kids = [x for k, x in e.items() if k.startswith(parent + ".") and k.count(".") == key.count(".")]
             it.insert_after = e[parent].line
             it.insert_indent = kids[0].indent if kids else e[parent].indent + 2
+        elif key.startswith(ALIAS_KEY + ".") and parent not in e and ALIAS_KEY in e and e[ALIAS_KEY].value == "":
+            # an alias this profile does not have yet: its first line writes the whole alias, the second rides along
+            if not any(o.key.startswith(parent + ".") for o in out):
+                name = parent.split(".", 1)[1]
+                c = w.aliases[name]
+                kids = [x for k, x in e.items() if k.startswith(ALIAS_KEY + ".") and k.count(".") == 1]
+                leaves = [x for k, x in e.items() if k.startswith(ALIAS_KEY + ".") and k.count(".") == 2]
+                ind = kids[0].indent if kids else e[ALIAS_KEY].indent + 2
+                leaf = leaves[0].indent if leaves else ind + 2
+                it.insert_after = e[ALIAS_KEY].line
+                it.block = (f"{' ' * ind}{name}:\n{' ' * leaf}provider: {voicecfg.format_value(c.provider)}\n"
+                            f"{' ' * leaf}model: {voicecfg.format_value(c.model)}\n")
+        elif key.startswith(ALIAS_KEY + ".") and ALIAS_KEY not in e:
+            it.problem = f"no `{ALIAS_KEY}:` block to put it in"
         else:
             it.problem = f"no `{parent}:` block to put it in"
         out.append(it)
@@ -495,8 +542,9 @@ def _new_text(old: str, items: list[Item], words: str, date: str) -> str:
             x = e[i.key]
             lines[x.line] = x.head + voicecfg.format_value(i.want) + x.tail
         elif i.insert_after is not None:
-            inserts.append((i.insert_after, n, " " * i.insert_indent
+            inserts.append((i.insert_after, n, i.block or " " * i.insert_indent
                             + f"{i.key.rsplit('.', 1)[1]}: {voicecfg.format_value(i.want)}\n"))
+        # (an item with neither is the second line of a new alias: written by its first line's block)
     for after, _, text in sorted(inserts, reverse=True):
         lines.insert(after + 1, text)
     new = "".join(lines)
@@ -918,6 +966,11 @@ def status_lines(report: Report) -> list[str]:
             out.append(f"    helpers   {w.delegation.words()}")
         if w.vision:
             out.append(f"    vision    {w.vision.words()}")
+        if w.aliases:
+            groups: dict[Choice, list[str]] = {}
+            for name, c in w.aliases.items():
+                groups.setdefault(c, []).append(name)
+            out.append("    aliases   " + "; ".join(f"{', '.join(n)}: {c.words()}" for c, n in groups.items()))
         out += [f"    note      {n}" for n in w.notes]
     for prof in report.locked:
         out.append(f"{report.labels[prof]}: model locked in acd_rules.toml, never changed by modelcfg")
@@ -1060,10 +1113,14 @@ def main(argv: Optional[list[str]] = None) -> int:
         # otherwise it paints every changed backup red and offers to put the old one back
         written = sorted({Path(d.split("  (backup:")[0]).parent.name for d in done})
         edit = E.EditPaths.default()
-        for entry in accept_entries(report, written, f"{E.WHO} (modelcfg sync)", "(models.toml, `modelcfg sync "
-                                    "--apply`)"):
+        entries = accept_entries(report, written, f"{E.WHO} (modelcfg sync)", "(models.toml, `modelcfg sync --apply`)")
+        for entry in entries:
             E._append_history(edit, entry)
-        print(f"Recorded in the desk's history ({edit.history}) so its watcher expects the new values.")
+        if entries:
+            print(f"Recorded in the desk's history ({edit.history}) so its watcher expects the new values.")
+        else:                                           # e.g. only model_aliases changed: the watcher does not follow
+            print("Nothing the desk's watcher follows (model, effort, backups) changed, so its history is left "
+                  "as it is.")
         print(NEEDS)
     return 1 if errors else 0
 
