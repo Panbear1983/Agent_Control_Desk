@@ -851,12 +851,19 @@ def watcher_entries(mp: MarkPlan, written: list, who: str, now: Optional[_dt.dat
     """The desk's own watcher (acd_watch) expects each model and backup to stay as the desk last saved it. After the
     desk writes a mark through modelcfg, these "accept" lines (the watcher's own kind, never undone by u) tell it the
     new values are the desk's, so it neither paints them red nor puts the old ones back."""
+    return accept_entries(mp.report, written, who, f"(Agent Control Desk: {mp.words} marked {mp.verb}, through "
+                                                   "modelcfg)", now)
+
+
+def accept_entries(report: Report, written: list, who: str, why: str,
+                   now: Optional[_dt.datetime] = None) -> list[dict]:
+    """The watcher's "accept" lines for every model, effort and backup that a write of `report` changed in the
+    profiles `written` (a mark from the desk, or `sync --apply` on the command line)."""
     now = now or _dt.datetime.now()
     out = []
     for prof in written:
-        items = {i.key: i for i in mp.report.items if i.profile == prof}
-        label = mp.report.labels.get(prof, prof)
-        why = f"(Agent Control Desk: {mp.words} marked {mp.verb}, through modelcfg)"
+        items = {i.key: i for i in report.items if i.profile == prof}
+        label = report.labels.get(prof, prof)
 
         def add(key: str, before: Any, after: Any, what: str) -> None:
             out.append({"id": f"{now:%Y%m%d-%H%M%S}-{prof}-modelcfg-{len(out)}", "ts": now.timestamp(), "who": who,
@@ -1049,6 +1056,14 @@ def main(argv: Optional[list[str]] = None) -> int:
     if not done and not errors:
         print("No changes: everything already matches models.toml.")
     if done:
+        # tell the desk's watcher (acd_watch) that these values are the desk's now, as a mark from the desk does;
+        # otherwise it paints every changed backup red and offers to put the old one back
+        written = sorted({Path(d.split("  (backup:")[0]).parent.name for d in done})
+        edit = E.EditPaths.default()
+        for entry in accept_entries(report, written, f"{E.WHO} (modelcfg sync)", "(models.toml, `modelcfg sync "
+                                    "--apply`)"):
+            E._append_history(edit, entry)
+        print(f"Recorded in the desk's history ({edit.history}) so its watcher expects the new values.")
         print(NEEDS)
     return 1 if errors else 0
 

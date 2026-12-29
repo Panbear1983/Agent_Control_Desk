@@ -537,6 +537,32 @@ class TestThrottleCommand(unittest.TestCase):
         self.assertIn("Nothing was restarted", out)
         self.assertIn("  model: gemini-helium   # the helpers", w.text("assistant"))
 
+    def test_sync_apply_tells_the_desks_watcher(self):
+        """2026-12-29 (t_e6b38319): the first live `sync --apply` left the desk's watcher painting every changed
+        backup red ("the desk set on, the file now says off") and offering to put the dead model back."""
+        import dataclasses
+        import os
+        from unittest import mock
+
+        import acd_watch as W
+        w = World()
+        state = w.root / "acd"
+        paths = dataclasses.replace(E.EditPaths.default(), state=state, profiles=w.profiles)
+        seed = {"id": "seed", "ts": 1.0, "who": E.WHO, "kind": "backup", "profile": "assistant", "provider": AGY,
+                "model": "claude-sonnet-5-5", "before": False, "after": True, "ok": True}
+        E._append_history(paths, seed)                       # the desk once switched Kylie's Sonnet backup on
+        self.assertEqual(W.look(paths), [])
+        with mock.patch.dict(os.environ, {"ACD_STATE": str(state)}):
+            code, out = w.run("sync", "--apply", "--throttle", "claude")   # ... and the sync takes it off
+        self.assertEqual(code, 0, out)
+        self.assertIn("Recorded in the desk's history", out)
+        hist = E.read_history(paths)
+        self.assertTrue(any(e["kind"] == "accept" and e["key"] == f"backup|{AGY}|claude-sonnet-5-5"
+                            and e["after"] is False and "modelcfg sync" in e["who"] for e in hist), hist)
+        self.assertEqual(W.look(paths), [])                  # no drift: the watcher expects what sync wrote
+        paths.history.write_text(json.dumps(seed) + "\n", encoding="utf-8")
+        self.assertEqual([d.key for d in W.look(paths)], [f"backup|{AGY}|claude-sonnet-5-5"])   # without them: red
+
     def test_bad_words_exit_2_and_record_nothing(self):
         w = World()
         self.assertEqual(w.run("throttle", "bogus")[0], 2)
