@@ -26,13 +26,13 @@ AGY = F.AGY
 def world():
     w = F.make_world()
     F.add_agent(w, "orchestrator", model="claude-sonnet-5-5",
-                backups=[("claude-sonnet-5-5", AGY), ("gemini-3.8-flash", AGY)])
-    F.add_agent(w, "assistant", backups=[("gemini-3.8-flash", AGY), ("nvidia/nemotron-3.5-lightning-30b-a3b", "nvidia")])
+                backups=[("claude-sonnet-5-5", AGY), ("gemini-helium", AGY)])
+    F.add_agent(w, "assistant", backups=[("gemini-helium", AGY), ("nvidia/nemotron-3.5-lightning-30b-a3b", "nvidia")])
     F.add_agent(w, "builder", effort="high", addons=())
     F.add_agent(w, "simba", model="x-ai/grok-4.20", service="openrouter", effort="none")
     F.log(w, "orchestrator", F.turn(w.now - 90, "j1", "claude-sonnet-5-5", "anthropic", "cli"),
           F.failed(w.now - 80, "j1", "claude-sonnet-5-5", "anthropic", "Individual quota reached. Resets in 82h1m."),
-          F.fallback(w.now - 80, "j1", "claude-sonnet-5-5", "gemini-3.8-flash", AGY))
+          F.fallback(w.now - 80, "j1", "claude-sonnet-5-5", "gemini-helium", AGY))
     F.log(w, "assistant", F.turn(w.now - 60, "k1", "claude-opus-5-5", "anthropic", "telegram"))
     F.log(w, "simba", F.turn(w.now - 60, "s1", "x-ai/grok-4.20", "openrouter", "bot_room"))
     return w

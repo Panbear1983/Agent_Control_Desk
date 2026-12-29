@@ -41,17 +41,17 @@ class TextTransforms(unittest.TestCase):
 
     def test_backup_off_then_on_puts_the_same_lines_back_in_the_same_place(self):
         old = F.config_yaml("claude-opus-5-5", "anthropic", "medium")
-        off, raw, position = E.remove_backup(old, AGY, "gemini-3.8-flash", "2026-11-17")
+        off, raw, position = E.remove_backup(old, AGY, "gemini-helium", "2026-11-17")
         self.assertEqual(position, 2)
         self.assertEqual([i.model for i in E.read_block(off).items],
                          ["claude-opus-5-5", "nvidia/nemotron-3.5-lightning-30b-a3b"])
-        self.assertIn("backup switched off (the desk remembers it): gemini-3.8-flash", off)
-        on = E.insert_backup(off, AGY, "gemini-3.8-flash", raw, position, "2026-11-18")
+        self.assertIn("backup switched off (the desk remembers it): gemini-helium", off)
+        on = E.insert_backup(off, AGY, "gemini-helium", raw, position, "2026-11-18")
         self.assertEqual([i.model for i in E.read_block(on).items],
-                         ["claude-opus-5-5", "gemini-3.8-flash", "nvidia/nemotron-3.5-lightning-30b-a3b"])
+                         ["claude-opus-5-5", "gemini-helium", "nvidia/nemotron-3.5-lightning-30b-a3b"])
         self.assertNotIn("switched off", on)
         self.assertEqual(E.diff_lines(old, on), ["+ # 2026-11-18 Agent Control Desk: backup switched on: "
-                                                 f"gemini-3.8-flash via {AGY}"])
+                                                 f"gemini-helium via {AGY}"])
         self.assertIn("# last resort", on)
 
     def test_last_backup_off_leaves_an_empty_list_and_first_on_rebuilds_it(self):
@@ -166,7 +166,7 @@ class ArmedWrites(unittest.TestCase):
         off = E.set_backup("assistant", *NV, False, w.edit, loader=L, now=WHEN)
         self.assertTrue(off.ok and not off.dry, off.message)
         self.assertEqual([d["model"] for d in E.managed(cfg(w).read_text())["fallback_providers"]],
-                         ["claude-opus-5-5", "gemini-3.8-flash"])
+                         ["claude-opus-5-5", "gemini-helium"])
         rec = E.read_off(w.edit)["assistant"]
         self.assertEqual((rec[0]["provider"], rec[0]["model"], rec[0]["position"]), (*NV, 3))
         self.assertIn("# last resort", "".join(rec[0]["raw"]))
@@ -399,7 +399,7 @@ class RealHermesReader(unittest.TestCase):
         data = voicecfg.hermes_readback(cfg(w))
         self.assertEqual(data["model"]["default"], "claude-sonnet-5-5")
         self.assertEqual([d["model"] for d in data["fallback_providers"]],
-                         ["claude-opus-5-5", "gemini-3.8-flash", "gpt-5.4-mini"])
+                         ["claude-opus-5-5", "gemini-helium", "gpt-5.4-mini"])
         self.assertEqual(data["tts"]["provider"], "natural", "the rest of the file still reads")
 
 

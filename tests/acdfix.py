@@ -2,7 +2,7 @@
 real settings, logs, windows or the network.
 
     w = make_world()                       # w.paths (acd_data.Paths), w.root, w.now
-    add_agent(w, "assistant", model="claude-opus-5-5", service="anthropic", backups=[("gemini-3.8-flash", "agy")])
+    add_agent(w, "assistant", model="claude-opus-5-5", service="anthropic", backups=[("gemini-helium", "agy")])
     log(w, "assistant", turn(w.now - 60, "s1", "claude-opus-5-5", "anthropic"))
 
 The fake settings files are written as JSON (which is also valid YAML) and read by `loader`, so the tests need
@@ -144,7 +144,7 @@ def fallback(ts: float, session: str, old: str, new: str, service: str) -> str:
             f"{old} → {new} ({service})")
 
 
-def signin_failed(ts: float, to: str = f"{AGY}/gemini-3.8-flash") -> str:
+def signin_failed(ts: float, to: str = f"{AGY}/gemini-helium") -> str:
     return (f"{stamp(ts)} WARNING hermes_cli.runtime_provider: Primary provider auth failed (No Anthropic "
             f"credentials found. Run 'hermes auth add anthropic' to sign in.). Falling back to {to}")
 
@@ -303,7 +303,7 @@ def config_yaml(model: str, service: str, effort: str) -> str:
             "fallback_providers:\n"
             "  # first choice\n"
             "  - provider: antigravity-subscription-directsdk\n    model: claude-opus-5-5\n"
-            "  - provider: antigravity-subscription-directsdk\n    model: gemini-3.8-flash\n"
+            "  - provider: antigravity-subscription-directsdk\n    model: gemini-helium\n"
             "  - provider: nvidia\n    model: nvidia/nemotron-3.5-lightning-30b-a3b   # last resort\n"
             f"agent:\n  reasoning_effort: {effort}\n"
             "plugins:\n  enabled:\n    - team-room-telegram\n")

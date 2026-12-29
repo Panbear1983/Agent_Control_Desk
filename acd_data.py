@@ -63,6 +63,9 @@ DLS_PLUGIN = "dls-observer"
 MODEL_NAMES = {
     "claude-opus-5-5": "Claude Opus 5.5", "claude-sonnet-5-5": "Claude Sonnet 5.5",
     "claude-haiku-5-5": "Claude Haiku 5.5", "claude-fable-5-2": "Claude Fable 5.2",
+    "gemini-helium": "Gemini Helium", "gemini-4-neon": "Gemini Neon", "gemini-4-carbon": "Gemini Carbon",
+    "gemini-4-hydrogen": "Gemini Hydrogen",                       # agy 1.6.5 names, with agy's own labels
+    # gone since agy 1.6.5 (2026-12-28); kept so older log lines still read plainly
     "gemini-3.8-flash": "Gemini 3.8 Flash", "gemini-4-argon": "Gemini 4 Argon",
     "x-ai/grok-4.20": "Grok 4.20", "gpt-5.4-mini": "GPT 5.4 mini",
 }

@@ -33,16 +33,16 @@ class ParseLog(unittest.TestCase):
     def test_drop_to_a_backup_keeps_the_reason(self):
         text = "\n".join([F.turn(F.NOW, "s1", "claude-sonnet-5-5", AGY),
                           F.failed(F.NOW + 8, "s1", "claude-sonnet-5-5", AGY, QUOTA),
-                          F.fallback(F.NOW + 8, "s1", "claude-sonnet-5-5", "gemini-3.8-flash", AGY)])
+                          F.fallback(F.NOW + 8, "s1", "claude-sonnet-5-5", "gemini-helium", AGY)])
         t = D.parse_log(text)[0]
         self.assertTrue(t.dropped)
-        self.assertEqual((t.end_model, t.end_service, t.drops), ("gemini-3.8-flash", AGY, 1))
+        self.assertEqual((t.end_model, t.end_service, t.drops), ("gemini-helium", AGY, 1))
         self.assertIn("quota reached", t.reason)
 
     def test_a_drop_belongs_to_its_own_chat_only(self):
         text = "\n".join([F.turn(F.NOW, "a", "claude-opus-5-5", "anthropic"),
                           F.turn(F.NOW + 1, "b", "claude-opus-5-5", "anthropic"),
-                          F.fallback(F.NOW + 2, "a", "claude-opus-5-5", "gemini-3.8-flash", AGY)])
+                          F.fallback(F.NOW + 2, "a", "claude-opus-5-5", "gemini-helium", AGY)])
         a, b = D.parse_log(text)
         self.assertTrue(a.dropped)
         self.assertFalse(b.dropped)
@@ -56,8 +56,8 @@ class ParseLog(unittest.TestCase):
         self.assertIn("nothing", t.reason)
 
     def test_sign_in_failure_attaches_to_the_next_reply_only(self):
-        text = "\n".join([F.signin_failed(F.NOW), F.turn(F.NOW + 1, "s1", "gemini-3.8-flash", AGY),
-                          F.turn(F.NOW + 600, "s1", "gemini-3.8-flash", AGY, history=2)])
+        text = "\n".join([F.signin_failed(F.NOW), F.turn(F.NOW + 1, "s1", "gemini-helium", AGY),
+                          F.turn(F.NOW + 600, "s1", "gemini-helium", AGY, history=2)])
         first, second = D.parse_log(text)
         self.assertIn("No Anthropic credentials", first.signin_failed)
         self.assertEqual(second.signin_failed, "")
@@ -92,7 +92,7 @@ class Words(unittest.TestCase):
 class Collect(unittest.TestCase):
     def test_plain_reply_is_green(self):
         w = F.make_world()
-        F.add_agent(w, "assistant", backups=[("claude-opus-5-5", AGY), ("gemini-3.8-flash", AGY)])
+        F.add_agent(w, "assistant", backups=[("claude-opus-5-5", AGY), ("gemini-helium", AGY)])
         F.log(w, "assistant", F.turn(w.now - 60, "s1", "claude-opus-5-5", "anthropic", "telegram"))
         snap = F.collect(w)
         v = F.agent(snap, "assistant")
@@ -100,24 +100,24 @@ class Collect(unittest.TestCase):
         self.assertEqual((v.model.model, v.model.service, v.model.effort), ("claude-opus-5-5", "anthropic", "medium"))
         self.assertEqual((v.last.status, v.last.answered_model), (D.GREEN, "claude-opus-5-5"))
         self.assertEqual([(b.position, b.model, b.on) for b in v.backups],
-                         [(1, "claude-opus-5-5", True), (2, "gemini-3.8-flash", True)])
+                         [(1, "claude-opus-5-5", True), (2, "gemini-helium", True)])
         self.assertEqual(v.worst, D.GREEN)
         self.assertEqual([wn.status for wn in snap.warnings], [D.GREEN])
         self.assertEqual(snap.warnings[0].text, "nothing needs attention")
 
     def test_reply_that_dropped_to_a_backup_is_red_with_the_reason(self):
         w = F.make_world()
-        F.add_agent(w, "assistant", backups=[("gemini-3.8-flash", AGY)])
+        F.add_agent(w, "assistant", backups=[("gemini-helium", AGY)])
         F.log(w, "assistant", F.turn(w.now - 60, "s1", "claude-opus-5-5", "anthropic"),
               F.failed(w.now - 50, "s1", "claude-opus-5-5", "anthropic", QUOTA),
-              F.fallback(w.now - 50, "s1", "claude-opus-5-5", "gemini-3.8-flash", AGY))
+              F.fallback(w.now - 50, "s1", "claude-opus-5-5", "gemini-helium", AGY))
         snap = F.collect(w)
         v = F.agent(snap, "assistant")
         self.assertEqual(v.last.status, D.RED)
         self.assertTrue(v.last.dropped)
-        self.assertEqual(v.last.answered_model, "gemini-3.8-flash")
+        self.assertEqual(v.last.answered_model, "gemini-helium")
         self.assertIn("allowance is used up", v.last.note)
-        self.assertIn("Gemini 3.8 Flash answered", v.last.note)
+        self.assertIn("Gemini Helium answered", v.last.note)
         self.assertEqual(v.drops_today, 1)
         self.assertTrue(any(wn.status == D.RED and "1 agent had the main model fail" in wn.text
                             for wn in snap.warnings))
@@ -127,7 +127,7 @@ class Collect(unittest.TestCase):
         F.add_agent(w, "assistant")
         day = 24 * 3600
         F.log(w, "assistant", F.turn(w.now - day - 60, "s0", "claude-opus-5-5", "anthropic"),
-              F.fallback(w.now - day - 50, "s0", "claude-opus-5-5", "gemini-3.8-flash", AGY),
+              F.fallback(w.now - day - 50, "s0", "claude-opus-5-5", "gemini-helium", AGY),
               F.turn(w.now - 60, "s1", "claude-opus-5-5", "anthropic"))
         self.assertEqual(F.agent(F.collect(w), "assistant").drops_today, 0)
 
@@ -146,9 +146,9 @@ class Collect(unittest.TestCase):
 
     def test_sign_in_failure_is_red_not_an_old_chat(self):
         w = F.make_world()
-        F.add_agent(w, "assistant", backups=[("gemini-3.8-flash", AGY)])
+        F.add_agent(w, "assistant", backups=[("gemini-helium", AGY)])
         F.log(w, "assistant", F.signin_failed(w.now - 61),
-              F.turn(w.now - 60, "s1", "gemini-3.8-flash", AGY, "cli"))
+              F.turn(w.now - 60, "s1", "gemini-helium", AGY, "cli"))
         snap = F.collect(w)
         v = F.agent(snap, "assistant")
         self.assertEqual(v.last.status, D.RED)
@@ -159,7 +159,7 @@ class Collect(unittest.TestCase):
 
     def test_job_pin_and_chat_choice_are_blue(self):
         w = F.make_world()
-        F.add_agent(w, "builder", backups=[("gemini-4-argon", AGY)], addons=())
+        F.add_agent(w, "builder", backups=[("gemini-4-neon", AGY)], addons=())
         F.log(w, "builder", F.turn(w.now - 60, "job1", "claude-sonnet-5-5", "anthropic", "kanban"))
         v = F.agent(F.collect(w), "builder")
         self.assertEqual(v.last.status, D.BLUE)

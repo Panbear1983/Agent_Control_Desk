@@ -206,7 +206,7 @@ HERMES_VOICE_NOTE = (f"(Voice call with {USER_NAME}: they hear you and are not r
 # Google retired the old Gemini CLI for individual subscribers; `agy` is its replacement and
 # runs the Gemini models on the same subscription. Absent -> Gemini is simply not offered.
 GEMINI_BIN = os.environ.get("VOICE_DESK_GEMINI_BIN", str(HOME / ".local/bin/agy"))
-GEMINI_MODEL = "gemini-3.8-flash-medium"          # `agy models` lists the choices
+GEMINI_MODEL = "gemini-helium-medium"             # `agy models` lists the choices (agy 1.6.5 dropped 3.8 Flash)
 GEMINI_TURN_TIMEOUT_SEC = 600
 GEMINI_SESSION_FILE = STATE_DIR / "gemini_session"
 

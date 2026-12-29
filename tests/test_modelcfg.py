@@ -21,12 +21,12 @@ import voicecfg
 
 AGY = D.AGY
 LIGHTNING = "nvidia/nemotron-3.5-lightning-30b-a3b"
-STANDARD = [(AGY, "claude-sonnet-5-5"), (AGY, "gemini-3.8-flash"), ("openai-codex", "gpt-5.4-mini"), ("nvidia", LIGHTNING)]
+STANDARD = [(AGY, "claude-sonnet-5-5"), (AGY, "gemini-helium"), ("openai-codex", "gpt-5.4-mini"), ("nvidia", LIGHTNING)]
 
 BLUEPRINT = f'''
 [ladder]
 ag_claude = {{ provider = "{AGY}", model = "claude-sonnet-5-5" }}
-ag_gemini = {{ provider = "{AGY}", model = "gemini-3.8-flash" }}
+ag_gemini = {{ provider = "{AGY}", model = "gemini-helium" }}
 codex = {{ provider = "openai-codex", model = "gpt-5.4-mini" }}
 nvidia = {{ provider = "nvidia", model = "{LIGHTNING}" }}
 
@@ -37,12 +37,12 @@ effort = "medium"
 
 [agents.assistant]
 mode = "split"
-model = {{ provider = "{AGY}", model = "gemini-4-argon-high" }}
+model = {{ provider = "{AGY}", model = "gemini-4-neon-high" }}
 effort = "medium"
 delegation = {{ provider = "anthropic", model = "claude-sonnet-5-5" }}
-vision = {{ provider = "{AGY}", model = "gemini-4-argon-high" }}
-delegation_spares = [{{ provider = "{AGY}", model = "gemini-3.8-flash" }}, {{ provider = "openai-codex", model = "gpt-5.4-mini" }}]
-vision_spares = [{{ provider = "{AGY}", model = "gemini-3.8-flash" }}, {{ provider = "openai-codex", model = "gpt-5.4-mini" }}]
+vision = {{ provider = "{AGY}", model = "gemini-4-neon-high" }}
+delegation_spares = [{{ provider = "{AGY}", model = "gemini-helium" }}, {{ provider = "openai-codex", model = "gpt-5.4-mini" }}]
+vision_spares = [{{ provider = "{AGY}", model = "gemini-helium" }}, {{ provider = "openai-codex", model = "gpt-5.4-mini" }}]
 
 [agents.simba]
 mode = "linear"
@@ -66,7 +66,7 @@ fallback_providers:
   - provider: {AGY}
     model: claude-sonnet-5-5
   - provider: {AGY}
-    model: gemini-3.8-flash
+    model: gemini-helium
   - provider: openai-codex
     model: gpt-5.4-mini
   - provider: nvidia
@@ -80,7 +80,7 @@ tts:
 
 ASSISTANT = f'''model:
   provider: {AGY}
-  default: gemini-4-argon-high
+  default: gemini-4-neon-high
   base_url: ''
   api_mode: ''
 fallback_providers:
@@ -88,7 +88,7 @@ fallback_providers:
   - provider: {AGY}
     model: claude-sonnet-5-5
   - provider: {AGY}
-    model: gemini-3.8-flash
+    model: gemini-helium
   - provider: openai-codex
     model: gpt-5.4-mini
   - provider: nvidia
@@ -108,7 +108,7 @@ delegation:
 auxiliary:
   vision:
     provider: {AGY}
-    model: gemini-4-argon-high
+    model: gemini-4-neon-high
   web_extract:
     provider: {AGY}
     model: claude-sonnet-5-5
@@ -229,7 +229,7 @@ class TestParse(unittest.TestCase):
 
     def test_agent_rung_override_must_fit_the_rung(self):
         self.bad(BLUEPRINT + '\n[agents.x]\nmodel = { provider = "anthropic", model = "claude-opus-5-5" }\n'
-                             'ag_claude = "gemini-3.8-flash"\n', "does not belong on rung 2a")
+                             'ag_claude = "gemini-helium"\n', "does not belong on rung 2a")
 
     def test_unknown_key_bad_effort_bad_order_bad_mode(self):
         base = '\n[agents.x]\nmodel = { provider = "anthropic", model = "claude-opus-5-5" }\n'
@@ -269,8 +269,8 @@ class TestStandardLadder(unittest.TestCase):
 
     def test_a_rung_can_be_off_and_the_order_changed(self):
         w = M.effective(self.plan('nvidia = false\norder = ["ag_gemini", "ag_claude", "codex", "nvidia"]\n'
-                                  'ag_gemini = "gemini-4-argon"\n'), set())
-        self.assertEqual(pairs(w.fallback), [(AGY, "gemini-4-argon"), (AGY, "claude-sonnet-5-5"),
+                                  'ag_gemini = "gemini-4-neon"\n'), set())
+        self.assertEqual(pairs(w.fallback), [(AGY, "gemini-4-neon"), (AGY, "claude-sonnet-5-5"),
                                              ("openai-codex", "gpt-5.4-mini")])
 
     def test_a_ladder_agent_ignores_a_throttle_flag(self):
@@ -285,7 +285,7 @@ class TestStandardLadder(unittest.TestCase):
         self.assertEqual(pairs(wb.fallback)[:3], STANDARD[:3])
         self.assertEqual(pairs(wb.fallback)[3], ("nvidia", "nvidia/nemotron-3-ultra-550b-a55b"))
         b = M.effective(bp.agents["builder"], set())
-        self.assertEqual(pairs(b.fallback), [(AGY, "gemini-4-argon"), (AGY, "claude-sonnet-5-5"),
+        self.assertEqual(pairs(b.fallback), [(AGY, "gemini-4-neon"), (AGY, "claude-sonnet-5-5"),
                                              ("openai-codex", "gpt-5.4-mini"), ("nvidia", LIGHTNING)])
 
 
@@ -298,9 +298,9 @@ class TestKylie(unittest.TestCase):
     def test_normal_mode_splits_brain_from_hands(self):
         w = M.effective(self.test_plan, set())
         self.assertEqual(w.state, "Split fallback, normal (Brain and Hands split)")
-        self.assertEqual(w.main.pair(), (AGY, "gemini-4-argon-high"))
+        self.assertEqual(w.main.pair(), (AGY, "gemini-4-neon-high"))
         self.assertEqual(pr(w.delegation), ("anthropic", "claude-sonnet-5-5"))
-        self.assertEqual(pr(w.vision), (AGY, "gemini-4-argon-high"))
+        self.assertEqual(pr(w.vision), (AGY, "gemini-4-neon-high"))
         self.assertEqual(pairs(w.fallback), STANDARD)
         self.assertEqual(dict(M.wants(w))["delegation.model"], "claude-sonnet-5-5")
         self.assertEqual(dict(M.wants(w))["auxiliary.vision.provider"], AGY)
@@ -308,9 +308,9 @@ class TestKylie(unittest.TestCase):
     def test_throttled_claude_moves_helpers_and_backups_away_from_claude(self):
         w = M.effective(self.test_plan, {"claude"})
         self.assertEqual(w.hits, ["claude"])
-        self.assertEqual(w.main.pair(), (AGY, "gemini-4-argon-high"))           # the Brain is not Claude: stays
-        self.assertEqual(pr(w.delegation), (AGY, "gemini-3.8-flash"))         # first spare that is not Claude
-        self.assertEqual(pr(w.vision), (AGY, "gemini-4-argon-high"))
+        self.assertEqual(w.main.pair(), (AGY, "gemini-4-neon-high"))           # the Brain is not Claude: stays
+        self.assertEqual(pr(w.delegation), (AGY, "gemini-helium"))         # first spare that is not Claude
+        self.assertEqual(pr(w.vision), (AGY, "gemini-4-neon-high"))
         self.assertEqual(pairs(w.fallback), STANDARD[1:])
         self.assertTrue(all(M.family(c.model) != "claude" for c in [w.main, w.delegation, w.vision, *w.fallback]))
 
@@ -324,7 +324,7 @@ class TestKylie(unittest.TestCase):
 
     def test_throttling_the_anthropic_service_only(self):
         w = M.effective(self.test_plan, {"anthropic"})
-        self.assertEqual(pr(w.delegation), (AGY, "gemini-3.8-flash"))
+        self.assertEqual(pr(w.delegation), (AGY, "gemini-helium"))
         self.assertEqual(pairs(w.fallback), STANDARD)                           # Claude on Antigravity is fine
 
     def test_one_family_on_one_service(self):
@@ -334,7 +334,7 @@ class TestKylie(unittest.TestCase):
 
     def test_every_choice_throttled_keeps_the_blueprint_and_says_so(self):
         w = M.effective(self.test_plan, {"claude", "gemini", "gpt", "nemotron"})
-        self.assertEqual(w.main.pair(), (AGY, "gemini-4-argon-high"))
+        self.assertEqual(w.main.pair(), (AGY, "gemini-4-neon-high"))
         self.assertEqual(w.fallback, [])
         self.assertTrue(any("every rung is marked out" in n for n in w.notes))
         self.assertTrue(w.main_dead)
@@ -387,7 +387,7 @@ class TestCheckAndDryRun(unittest.TestCase):
         code, out = w.run("sync", "--dry-run", "--throttle", "claude")
         self.assertEqual(code, 0, out)
         self.assertIn("-  model: claude-sonnet-5-5   # the helpers", out)
-        self.assertIn("+  model: gemini-3.8-flash   # the helpers", out)
+        self.assertIn("+  model: gemini-helium   # the helpers", out)
         self.assertIn(f"+  provider: {AGY}", out)
         self.assertIn("throttled: claude", out)
         self.assertIn("1 files would change", out)
@@ -423,14 +423,14 @@ class TestApply(unittest.TestCase):
         self.assertEqual(bak.read_text(encoding="utf-8"), old)          # backup = the file exactly as it was
         self.assertIn("# 2026-11-03 Peter: a note of Peter's inside the list, must survive", new)
         self.assertIn("  # keep me\n  reasoning_effort: medium\n", new)
-        self.assertIn("  model: gemini-3.8-flash   # the helpers\n", new)  # inline comment kept
+        self.assertIn("  model: gemini-helium   # the helpers\n", new)  # inline comment kept
         self.assertIn(f"  web_extract:\n    provider: {AGY}\n    model: claude-sonnet-5-5\n", new)  # not managed
         self.assertIn(f"  agy-claude:\n    provider: {AGY}\n    model: claude-sonnet-5-5\n", new)
         changed = [ln for ln in E.diff_lines(old, new)]
         self.assertTrue(all("model" in ln or "provider" in ln or "Agent Control Desk" in ln or "#" in ln
                             for ln in changed), changed)
         data = line_loader(w.cfg("assistant"))
-        self.assertEqual(data["delegation"], {"model": "gemini-3.8-flash", "provider": AGY})
+        self.assertEqual(data["delegation"], {"model": "gemini-helium", "provider": AGY})
         self.assertEqual([tuple(d.values()) for d in data["fallback_providers"]], STANDARD[1:])
         self.assertEqual(w.text("orchestrator"), ORCHESTRATOR)          # nothing to change there: not touched
         self.assertEqual(M.drift(w.report({"claude": ""}).items), [])   # a second sync has nothing to do
@@ -503,9 +503,9 @@ class TestApply(unittest.TestCase):
         done, errors = M.apply(w.report({"claude": ""}), w.backups, loader)
         self.assertEqual(errors, [])
         data = voicecfg.hermes_readback(w.cfg("assistant"))
-        self.assertEqual(data["delegation"], {"model": "gemini-3.8-flash", "provider": AGY})
+        self.assertEqual(data["delegation"], {"model": "gemini-helium", "provider": AGY})
         self.assertEqual(M._pairs(data["fallback_providers"]), STANDARD[1:])
-        self.assertEqual(data["model"]["default"], "gemini-4-argon-high")
+        self.assertEqual(data["model"]["default"], "gemini-4-neon-high")
         self.assertEqual(data["auxiliary"]["web_extract"]["model"], "claude-sonnet-5-5")
 
 
@@ -517,7 +517,7 @@ class TestThrottleCommand(unittest.TestCase):
         code, out = w.run("throttle", "claude")
         self.assertEqual(code, 0, out)
         self.assertIn("claude throttled", out)
-        self.assertIn("+  model: gemini-3.8-flash   # the helpers", out)       # shown, not written
+        self.assertIn("+  model: gemini-helium   # the helpers", out)       # shown, not written
         self.assertEqual(w.text("assistant"), before)
         self.assertEqual(json.loads(w.throttle_file.read_text())["throttled"][0]["what"], "claude")
         code, out = w.run("check")
@@ -535,7 +535,7 @@ class TestThrottleCommand(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertIn("wrote", out)
         self.assertIn("Nothing was restarted", out)
-        self.assertIn("  model: gemini-3.8-flash   # the helpers", w.text("assistant"))
+        self.assertIn("  model: gemini-helium   # the helpers", w.text("assistant"))
 
     def test_bad_words_exit_2_and_record_nothing(self):
         w = World()
@@ -632,9 +632,9 @@ class TestRepoKylieSplit(unittest.TestCase):
 
     def test_split_spares_must_reach_another_service(self):
         import tomllib
-        text = BLUEPRINT.replace(f'vision_spares = [{{ provider = "{AGY}", model = "gemini-3.8-flash" }}, '
+        text = BLUEPRINT.replace(f'vision_spares = [{{ provider = "{AGY}", model = "gemini-helium" }}, '
                                  '{ provider = "openai-codex", model = "gpt-5.4-mini" }]',
-                                 f'vision_spares = [{{ provider = "{AGY}", model = "gemini-3.8-flash" }}]')
+                                 f'vision_spares = [{{ provider = "{AGY}", model = "gemini-helium" }}]')
         self.assertNotEqual(text, BLUEPRINT)
         with self.assertRaises(M.BlueprintError) as cm:
             M.parse(tomllib.loads(text))
@@ -749,7 +749,7 @@ class TestDeskControl(unittest.TestCase):
         view = M.desk_view(w.models, w.rules_path, w.throttle_file)
         self.assertEqual(list(view.throttled), ["claude"])
         self.assertEqual(view.agents["assistant"].hits, ("claude",))
-        self.assertIn("Gemini 3.8 Flash", view.agents["assistant"].helpers)
+        self.assertIn("Gemini Helium", view.agents["assistant"].helpers)
 
     def test_preview_shows_what_moves_and_writes_nothing(self):
         w = World()
@@ -760,9 +760,9 @@ class TestDeskControl(unittest.TestCase):
         self.assertEqual([p.parent.name for p in mp.changes], ["assistant"])
         said = "\n".join(mp.lines)
         self.assertIn("Kylie (assistant): backups Claude Sonnet 5.5 via Antigravity, then", said)
-        self.assertIn("helpers Claude Sonnet 5.5 via Claude sub. -> Gemini 3.8 Flash via Antigravity", said)
+        self.assertIn("helpers Claude Sonnet 5.5 via Claude sub. -> Gemini Helium via Antigravity", said)
         self.assertIn("Jarvis: Linear fallback, nothing moves", said)
-        self.assertTrue(any(ln.strip().startswith("+ ") and "gemini-3.8-flash" in ln for ln in mp.diff()))
+        self.assertTrue(any(ln.strip().startswith("+ ") and "gemini-helium" in ln for ln in mp.diff()))
         self.assertEqual((mp.dangers, mp.problems, mp.already), ([], [], []))
         self.assertEqual({p: w.text(p) for p in before}, before)
         self.assertFalse(w.throttle_file.exists())

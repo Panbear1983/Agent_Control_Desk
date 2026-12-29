@@ -128,7 +128,7 @@ async def open_cell(app, pilot, row_key: str, column) -> None:
 class LadderFacts(unittest.TestCase):
     def test_every_backup_has_its_rung_and_anything_else_is_an_extra(self):
         self.assertEqual(D.rung_of(AGY, "claude-opus-5-5"), "ag_claude")
-        self.assertEqual(D.rung_of(AGY, "gemini-4-argon"), "ag_gemini")
+        self.assertEqual(D.rung_of(AGY, "gemini-4-neon"), "ag_gemini")
         self.assertEqual(D.rung_of("openai-codex", "gpt-5.4-mini"), "codex")
         self.assertEqual(D.rung_of("nvidia", ULTRA), "nvidia")
         self.assertEqual(D.rung_of("anthropic", "claude-sonnet-5-5"), "")       # a lighter model on the main service
@@ -148,7 +148,7 @@ class LadderFacts(unittest.TestCase):
 
     def test_a_list_that_is_not_in_order_is_shown_as_it_is_with_a_yellow_light_and_never_reordered(self):
         w = F.edit_world()
-        set_list(w, "assistant", [(AGY, "claude-opus-5-5"), (AGY, "gemini-3.8-flash"), ("nvidia", ULTRA), CODEX])
+        set_list(w, "assistant", [(AGY, "claude-opus-5-5"), (AGY, "gemini-helium"), ("nvidia", ULTRA), CODEX])
         before = F.tree_hashes(w.root)
         snap = F.edit_collect(w)
         v = F.agent(snap, "assistant")
@@ -158,7 +158,7 @@ class LadderFacts(unittest.TestCase):
         self.assertEqual({r.key: r.status for r in lad.rungs},
                          {"ag_claude": D.GREEN, "ag_gemini": D.GREEN, "codex": D.YELLOW, "nvidia": D.YELLOW})
         self.assertEqual([b.model for b in v.backups if b.on],                  # the truth: the file's own order
-                         ["claude-opus-5-5", "gemini-3.8-flash", ULTRA, "gpt-5.4-mini"])
+                         ["claude-opus-5-5", "gemini-helium", ULTRA, "gpt-5.4-mini"])
         story = acd.column_story(snap, v)
         self.assertIn("Not in the standard order", story)
         self.assertIn("A change on any rung writes the list in the standard order.", story)
@@ -183,28 +183,28 @@ class LadderFacts(unittest.TestCase):
         w = F.edit_world()
         F.log(w, "assistant", F.turn(w.now - 60, "k1", "claude-opus-5-5", "anthropic"),
               F.failed(w.now - 50, "k1", "claude-opus-5-5", "anthropic", "overloaded 529"),
-              F.fallback(w.now - 50, "k1", "claude-opus-5-5", "gemini-3.8-flash", AGY))
+              F.fallback(w.now - 50, "k1", "claude-opus-5-5", "gemini-helium", AGY))
         F.log(w, "orchestrator", F.turn(w.now - 60, "j1", "claude-sonnet-5-5", "anthropic"))
         snap = F.edit_collect(w)
         kylie, jarvis = F.agent(snap, "assistant"), F.agent(snap, "orchestrator")
         lad = D.ladder(kylie)
         self.assertEqual(lad.answered, "ag_gemini")
-        self.assertEqual(lad.below, "rung 2b (Gemini 3.8 Flash on Antigravity)")
+        self.assertEqual(lad.below, "rung 2b (Gemini Helium on Antigravity)")
         self.assertTrue(acd.cell_at("rung:ag_gemini", kylie).marker)
         self.assertFalse(acd.cell_at("rung:ag_claude", kylie).marker)
         self.assertTrue(acd.cell_text(acd.cell_at("rung:ag_gemini", kylie)).plain.startswith(
-            f"{acd.MARK} {acd.ANSWERED} Gemini Flash"))
+            f"{acd.MARK} {acd.ANSWERED} Gemini Helium"))
         self.assertEqual((D.ladder(jarvis).answered, D.ladder(jarvis).below), (D.MAIN_RUNG, ""))
         self.assertTrue(acd.cell_at("rung:main", jarvis).marker)
         texts = [x.text for x in snap.warnings]
         self.assertTrue(any("1 agent had the main model fail on the last reply and a backup answered: Kylie on rung 2b "
-                            "(Gemini 3.8 Flash on Antigravity)" in x for x in texts), texts)
+                            "(Gemini Helium on Antigravity)" in x for x in texts), texts)
 
     def test_a_rung_whose_allowance_is_used_up_is_red_with_the_day_it_comes_back(self):
         w = F.edit_world()
         F.log(w, "assistant", F.turn(w.now - 60, "k1", "claude-opus-5-5", AGY),
               F.quota(w.now - 59, "k1", "claude-opus-5-5", resets="86h46m59s"),
-              F.fallback(w.now - 58, "k1", "claude-opus-5-5", "gemini-3.8-flash", AGY))
+              F.fallback(w.now - 58, "k1", "claude-opus-5-5", "gemini-helium", AGY))
         v = F.agent(F.edit_collect(w), "assistant")
         back = dt.datetime.fromtimestamp(w.now - 59 + 86 * 3600 + 46 * 60 + 59)
         cell = acd.cell_at("rung:ag_claude", v)
@@ -239,7 +239,7 @@ class LadderChanges(unittest.TestCase):
         old = cfg(w).read_text(encoding="utf-8")
         r = E.set_rung("assistant", "codex", "gpt-5.4-mini", w.edit, loader=L, now=WHEN)
         self.assertTrue(r.ok and not r.dry, r.message)
-        self.assertEqual(listed(w), [(AGY, "claude-opus-5-5"), (AGY, "gemini-3.8-flash"), CODEX, ("nvidia", NV)])
+        self.assertEqual(listed(w), [(AGY, "claude-opus-5-5"), (AGY, "gemini-helium"), CODEX, ("nvidia", NV)])
         new = cfg(w).read_text(encoding="utf-8")
         for kept in ("# a comment that must stay", "  # first choice", "# last resort", "# the main model",
                      "reasoning_effort: medium", "    - team-room-telegram"):
@@ -252,7 +252,7 @@ class LadderChanges(unittest.TestCase):
         u = E.undo(w.edit, loader=L, now=WHEN + dt.timedelta(minutes=1))
         self.assertTrue(u.ok and not u.dry, u.message)
         self.assertIn("Undone:", u.message)
-        self.assertEqual(listed(w), [(AGY, "claude-opus-5-5"), (AGY, "gemini-3.8-flash"), ("nvidia", NV)])
+        self.assertEqual(listed(w), [(AGY, "claude-opus-5-5"), (AGY, "gemini-helium"), ("nvidia", NV)])
         self.assertIn("# last resort", cfg(w).read_text(encoding="utf-8"))
 
     def test_off_is_remembered_and_on_again_brings_the_entrys_own_lines_back(self):
@@ -260,7 +260,7 @@ class LadderChanges(unittest.TestCase):
         r = E.set_rung("assistant", "nvidia", None, w.edit, loader=L, now=WHEN)
         self.assertTrue(r.ok and not r.dry, r.message)
         self.assertIn("switched off (it was NVIDIA Nemotron 3.5 Lightning; the desk remembers it)", r.message)
-        self.assertEqual(listed(w), [(AGY, "claude-opus-5-5"), (AGY, "gemini-3.8-flash")])
+        self.assertEqual(listed(w), [(AGY, "claude-opus-5-5"), (AGY, "gemini-helium")])
         v = F.agent(F.edit_collect(w), "assistant")
         cell = acd.cell_at("rung:nvidia", v)
         self.assertEqual((cell.status, cell.words), (D.GREY, "off (Nemotron 3.5)"))
@@ -281,11 +281,11 @@ class LadderChanges(unittest.TestCase):
 
     def test_a_list_out_of_order_is_put_in_order_by_the_same_write_and_it_says_so(self):
         w = F.edit_world(armed=True)
-        set_list(w, "assistant", [("nvidia", NV), (AGY, "gemini-3.8-flash"), ("anthropic", "claude-sonnet-5-5")])
+        set_list(w, "assistant", [("nvidia", NV), (AGY, "gemini-helium"), ("anthropic", "claude-sonnet-5-5")])
         r = E.set_rung("assistant", "ag_claude", "claude-opus-5-5", w.edit, loader=L, now=WHEN)
         self.assertTrue(r.ok and not r.dry, r.message)
         self.assertIn("the list is also put in the standard order", r.message)
-        self.assertEqual(listed(w), [(AGY, "claude-opus-5-5"), (AGY, "gemini-3.8-flash"), ("nvidia", NV),
+        self.assertEqual(listed(w), [(AGY, "claude-opus-5-5"), (AGY, "gemini-helium"), ("nvidia", NV),
                                      ("anthropic", "claude-sonnet-5-5")])       # the extra is kept, after the ladder
         self.assertTrue(D.ladder(F.agent(F.edit_collect(w), "assistant")).in_order)
 
@@ -321,19 +321,19 @@ class LadderChanges(unittest.TestCase):
 
     def test_the_standard_ladder_plan_only_reads_whatever_the_armed_switch_says(self):
         w = F.edit_world(armed=True)
-        set_list(w, "wanna-buffet", [(AGY, "claude-opus-5-5"), (AGY, "gemini-3.8-flash"), ("nvidia", ULTRA), CODEX])
-        set_list(w, "tax_angel_esther", [(AGY, "gemini-3.8-flash"), ("anthropic", "claude-sonnet-5-5")])
-        set_list(w, "orchestrator", [(AGY, "claude-sonnet-5-5"), (AGY, "gemini-3.8-flash")])
+        set_list(w, "wanna-buffet", [(AGY, "claude-opus-5-5"), (AGY, "gemini-helium"), ("nvidia", ULTRA), CODEX])
+        set_list(w, "tax_angel_esther", [(AGY, "gemini-helium"), ("anthropic", "claude-sonnet-5-5")])
+        set_list(w, "orchestrator", [(AGY, "claude-sonnet-5-5"), (AGY, "gemini-helium")])
         before = F.tree_hashes(w.root)
         plans = {p.profile: p for p in E.plan_standard_ladder(w.edit, loader=L)}
         self.assertEqual(sorted(plans), ["assistant", "orchestrator", "tax_angel_esther", "wanna-buffet"])   # not Simba
         self.assertEqual(plans["assistant"].after,
-                         [(AGY, "claude-opus-5-5"), (AGY, "gemini-3.8-flash"), CODEX, ("nvidia", NV)])
+                         [(AGY, "claude-opus-5-5"), (AGY, "gemini-helium"), CODEX, ("nvidia", NV)])
         self.assertEqual(plans["wanna-buffet"].after,                           # keeps its own NVIDIA model, in order now
-                         [(AGY, "claude-opus-5-5"), (AGY, "gemini-3.8-flash"), CODEX, ("nvidia", ULTRA)])
+                         [(AGY, "claude-opus-5-5"), (AGY, "gemini-helium"), CODEX, ("nvidia", ULTRA)])
         self.assertIn("puts the rungs it already has in the standard order", plans["wanna-buffet"].notes)
         self.assertEqual(plans["tax_angel_esther"].after,                       # Claude on Antigravity = her main model
-                         [(AGY, "claude-opus-5-5"), (AGY, "gemini-3.8-flash"), CODEX, ("nvidia", NV),
+                         [(AGY, "claude-opus-5-5"), (AGY, "gemini-helium"), CODEX, ("nvidia", NV),
                           ("anthropic", "claude-sonnet-5-5")])
         self.assertTrue(any("keeps Claude Sonnet 5.5 via Claude sub. after the ladder" in n
                             for n in plans["tax_angel_esther"].notes))
@@ -380,7 +380,7 @@ class LadderChanges(unittest.TestCase):
         cfg(w).write_text(E.rewrite_backups(text, [(AGY, "claude-opus-5-5")], "2026-11-17", "by hand"), encoding="utf-8")
         drifts = W.look(w.edit, now=t1.timestamp() + 900)
         self.assertEqual(sorted(d.key for d in drifts if d.profile == "assistant"),
-                         sorted([f"backup|{AGY}|gemini-3.8-flash", "backup|openai-codex|gpt-5.4-mini", f"backup|nvidia|{NV}"]))
+                         sorted([f"backup|{AGY}|gemini-helium", "backup|openai-codex|gpt-5.4-mini", f"backup|nvidia|{NV}"]))
 
 
 # ---- the table, as facts ---------------------------------------------------------------------------------------
@@ -876,7 +876,7 @@ class TheMenus(unittest.IsolatedAsyncioTestCase):
             await pilot.press("enter")
             await settle(app, pilot)
             self.assertIn("Saved", notice(app))
-            self.assertEqual(listed(w), [(AGY, "claude-opus-5-5"), (AGY, "gemini-3.8-flash"), CODEX, ("nvidia", NV)])
+            self.assertEqual(listed(w), [(AGY, "claude-opus-5-5"), (AGY, "gemini-helium"), CODEX, ("nvidia", NV)])
             await pilot.press("escape")
             await settle(app, pilot)
             self.assertEqual(shown(app, "rung:codex", "Kylie"), f"{acd.MARK} GPT 5.4 mini")
@@ -1130,7 +1130,7 @@ class EveryAgentAtOnce(unittest.IsolatedAsyncioTestCase):
                 self.assertIn(name, words)
             self.assertIn("Simba is left out: no backups by design", words)
             self.assertNotIn("Simba - before", words)
-            self.assertIn("- before: 2a Opus 5.5 · 2b Gemini Flash", words)
+            self.assertIn("- before: 2a Opus 5.5 · 2b Gemini Helium", words)
             self.assertIn("adds rung 3, ChatGPT: GPT 5.4 mini", words)
             self.assertIn("DRY RUN", words)
             self.assertEqual(F.tree_hashes(w.root), before, "showing the plan wrote something")

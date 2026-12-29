@@ -82,10 +82,10 @@ class BannerFollowsTheRows(unittest.TestCase):
 class BackupsSayWhenTheyCannotAnswer(unittest.TestCase):
     def world(self):
         w = F.make_world()
-        F.add_agent(w, "assistant", backups=[("claude-opus-5-5", AGY), ("gemini-3.8-flash", AGY), (NVIDIA, "nvidia")])
+        F.add_agent(w, "assistant", backups=[("claude-opus-5-5", AGY), ("gemini-helium", AGY), (NVIDIA, "nvidia")])
         F.log(w, "assistant", F.turn(w.now - 60, "k1", "claude-opus-5-5", AGY),
               F.quota(w.now - 59, "k1", "claude-opus-5-5", resets="86h46m59s"),
-              F.fallback(w.now - 58, "k1", "claude-opus-5-5", "gemini-3.8-flash", AGY))
+              F.fallback(w.now - 58, "k1", "claude-opus-5-5", "gemini-helium", AGY))
         return w
 
     def test_only_the_model_whose_allowance_is_gone_is_marked_and_it_names_the_day(self):

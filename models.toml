@@ -46,15 +46,18 @@
 # gemini, gpt, nemotron) or one family on one service, e.g. "antigravity:claude" (Antigravity's Claude allowance only).
 
 # The standard ladder (Peter, 2026-11-17: ONE order for every agent). Rung 1 is the agent's own main model.
+# 2026-12-29 (card t_e6b38319): agy 1.6.5 dropped Gemini 3.8 Flash and Gemini 4 Argon. Rung 2b is now Gemini Helium,
+# the fastest Gemini on the new list (timed through agy, see the commit); Argon's place goes to Gemini Neon.
 [ladder]
 ag_claude = { provider = "antigravity-subscription-directsdk", model = "claude-sonnet-5-5" }   # rung 2a
-ag_gemini = { provider = "antigravity-subscription-directsdk", model = "gemini-3.8-flash" }    # rung 2b
+ag_gemini = { provider = "antigravity-subscription-directsdk", model = "gemini-helium" }       # rung 2b
 codex = { provider = "openai-codex", model = "gpt-5.4-mini" }                                  # rung 3
 nvidia = { provider = "nvidia", model = "nvidia/nemotron-3.5-lightning-30b-a3b" }              # rung 4
 
 [agents.orchestrator]          # Jarvis
 mode = "linear"
-model = { provider = "anthropic", model = "claude-sonnet-5-5" }
+# as the live profile has it (found 2026-12-29: Opus 5.5 primary); recorded here so a sync never changes it
+model = { provider = "anthropic", model = "claude-opus-5-5" }
 effort = "medium"
 
 [agents.builder]
@@ -62,8 +65,8 @@ mode = "linear"
 model = { provider = "anthropic", model = "claude-opus-5-5" }
 effort = "high"
 # Peter 2026-11-19: Gemini Argon first (its own allowance), because the Claude/GPT allowance on Antigravity was
-# empty and Sonnet there shares it.
-ag_gemini = "gemini-4-argon"
+# empty and Sonnet there shares it. 2026-12-29: Argon is gone since agy 1.6.5; Gemini Neon takes its place.
+ag_gemini = "gemini-4-neon"
 order = ["ag_gemini", "ag_claude", "codex", "nvidia"]
 
 [agents.assistant]             # Kylie
@@ -72,21 +75,21 @@ mode = "split"
 model = { provider = "anthropic", model = "claude-opus-5-5" }
 effort = "medium"
 # The Hands. Helpers as the live profile had them on 2026-11-27. The card suggested a cheaper routine model for
-# helpers (Gemini 3.8 Flash or GPT 5.4 mini): change this one line to switch.
+# helpers (Gemini Helium, which replaced Gemini 3.8 Flash, or GPT 5.4 mini): change this one line to switch.
 delegation = { provider = "anthropic", model = "claude-sonnet-5-5" }
 # Kylie 2026-11-27 (answering the validator): picture reading on Claude Sonnet via the Claude subscription, not on
 # Antigravity (out until about 3 Dec); Antigravity Gemini only as a later spare. The live profile still has Gemini 4
 # Argon High on Antigravity here, so `check` shows these two lines until a sync is approved.
 vision = { provider = "anthropic", model = "claude-sonnet-5-5" }
 delegation_spares = [
-    { provider = "antigravity-subscription-directsdk", model = "gemini-3.8-flash" },
+    { provider = "antigravity-subscription-directsdk", model = "gemini-helium" },
     { provider = "openai-codex", model = "gpt-5.4-mini" },
     { provider = "antigravity-subscription-directsdk", model = "claude-sonnet-5-5" },
     { provider = "nvidia", model = "nvidia/nemotron-3.5-lightning-30b-a3b" },
 ]
 vision_spares = [
     { provider = "openai-codex", model = "gpt-5.4-mini" },
-    { provider = "antigravity-subscription-directsdk", model = "gemini-3.8-flash" },
+    { provider = "antigravity-subscription-directsdk", model = "gemini-helium" },
 ]
 
 [agents.tax_angel_esther]      # Esther: meant to stay fixed on Claude Opus 5.5 (acd_rules.toml model_note)
@@ -99,3 +102,14 @@ mode = "linear"
 model = { provider = "anthropic", model = "claude-opus-5-5" }
 effort = "medium"
 nvidia = "nvidia/nemotron-3-ultra-550b-a55b"     # as the live profile had it on 2026-11-27 (the standard is Lightning)
+
+[agents.gamer]                 # the headless game-playing worker
+# Jarvis 2026-12-29 (card t_e6b38319): Gamer stays on Gemini and never on Claude, so it never touches Peter's Claude
+# allowance. Main = the fastest Gemini on agy 1.6.5's list (Helium), first backup = a stronger Gemini (Neon), then
+# ChatGPT and NVIDIA. No Claude rung at all.
+mode = "linear"
+model = { provider = "antigravity-subscription-directsdk", model = "gemini-helium" }
+effort = "low"
+ag_claude = false
+ag_gemini = "gemini-4-neon"
+order = ["ag_gemini", "codex", "nvidia"]

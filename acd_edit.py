@@ -72,7 +72,9 @@ SPEEDS = (("slower", 0.9), ("normal", 1.0), ("a bit faster", 1.1), ("fast", 1.2)
 EFFORTS = (("low", "low effort"), ("medium", "medium effort"), ("high", "high effort"))
 MODELS = {      # what an agent can run on its main service
     "anthropic": ("claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"),
-    "antigravity-subscription-directsdk": ("claude-opus-5-5", "claude-sonnet-5-5", "gemini-4-argon", "gemini-3.8-flash"),
+    # Gemini names as `agy models` lists them since agy 1.6.5 (2026-12-28 dropped 3.8 Flash and 4 Argon)
+    "antigravity-subscription-directsdk": ("claude-opus-5-5", "claude-sonnet-5-5", "gemini-4-neon", "gemini-4-carbon",
+                                           "gemini-helium", "gemini-4-hydrogen"),
     "openai-codex": ("gpt-5.4-mini",),
 }
 NVIDIA = ("nvidia", "nvidia/nemotron-3.5-lightning-30b-a3b")       # offered as a backup choice to every agent
@@ -747,7 +749,7 @@ def set_backup(profile: str, provider: str, model: str, on: bool, paths: EditPat
 #   rung 4  NVIDIA Nemotron
 LADDER_MODELS = {      # rung -> (service, the models offered on it)
     "ag_claude": (D.AGY, ("claude-opus-5-5", "claude-sonnet-5-5")),
-    "ag_gemini": (D.AGY, ("gemini-3.8-flash", "gemini-4-argon")),
+    "ag_gemini": (D.AGY, ("gemini-helium", "gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen")),   # agy 1.6.5
     "codex": ("openai-codex", ("gpt-5.4-mini",)),
     "nvidia": ("nvidia", ("nvidia/nemotron-3.5-lightning-30b-a3b", "nvidia/nemotron-3-ultra-550b-a55b")),
 }
@@ -932,7 +934,8 @@ def plan_standard_ladder(paths: EditPaths, profiles: Optional[list[str]] = None,
     switch says: it reads each settings file and writes nothing.
 
     Each agent keeps its own model on a rung where it already has one. A missing rung gets: on Antigravity the
-    same Claude model as its main model, then Gemini 3.8 Flash; on ChatGPT the model an agent already uses there;
+    same Claude model as its main model, then the first Gemini of LADDER_MODELS (Gemini Helium since agy 1.6.5);
+    on ChatGPT the model an agent already uses there;
     on NVIDIA the Nemotron model it already lists (or remembers), else the one most agents list.
     extras="keep" leaves backups that are not on the ladder after it; "drop" takes them off the list."""
     try:
@@ -972,8 +975,9 @@ def plan_standard_ladder(paths: EditPaths, profiles: Optional[list[str]] = None,
             want["ag_claude"] = (D.AGY, model)
             notes.append(f"adds rung 2a, Claude on Antigravity: {D.model_name(model)} (the same as its main model)")
         if "ag_gemini" not in want:
-            want["ag_gemini"] = (D.AGY, "gemini-3.8-flash")
-            notes.append("adds rung 2b, Gemini on Antigravity: Gemini 3.8 Flash")
+            gem = LADDER_MODELS["ag_gemini"][1][0]
+            want["ag_gemini"] = (D.AGY, gem)
+            notes.append(f"adds rung 2b, Gemini on Antigravity: {D.model_name(gem)}")
         if "codex" not in want:
             want["codex"] = tuple(codex)
             notes.append(f"adds rung 3, ChatGPT: {D.model_name(codex[1])}")

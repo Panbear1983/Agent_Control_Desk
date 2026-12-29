@@ -32,12 +32,12 @@ SONNET = ("anthropic", "claude-sonnet-5-5")
 def busy_world():
     """A world with something in every kind of cell: replies in the log, a used-up rung, an extra backup."""
     w = F.with_grid(F.edit_world())
-    T.set_list(w, "assistant", [(AGY, "claude-opus-5-5"), (AGY, "gemini-3.8-flash"), SONNET, ("nvidia", T.NV)])
-    T.set_list(w, "wanna-buffet", [(AGY, "claude-opus-5-5"), (AGY, "gemini-3.8-flash"), ("nvidia", T.ULTRA), T.CODEX])
+    T.set_list(w, "assistant", [(AGY, "claude-opus-5-5"), (AGY, "gemini-helium"), SONNET, ("nvidia", T.NV)])
+    T.set_list(w, "wanna-buffet", [(AGY, "claude-opus-5-5"), (AGY, "gemini-helium"), ("nvidia", T.ULTRA), T.CODEX])
     F.log(w, "orchestrator", F.turn(w.now - 300, "j1", "claude-sonnet-5-5", "anthropic"))
     F.log(w, "assistant", F.turn(w.now - 60, "k1", "claude-opus-5-5", AGY),
           F.quota(w.now - 59, "k1", "claude-opus-5-5", resets="86h46m59s"),
-          F.fallback(w.now - 58, "k1", "claude-opus-5-5", "gemini-3.8-flash", AGY))
+          F.fallback(w.now - 58, "k1", "claude-opus-5-5", "gemini-helium", AGY))
     F.log(w, "wanna-buffet", F.turn(w.now - 3 * 86400, "w1", "claude-opus-5-5", "anthropic", "cron"))
     return w
 
@@ -55,7 +55,7 @@ class Words(unittest.TestCase):
 
     def test_models_have_a_short_name_for_a_cell_and_the_full_name_stays_for_the_strip(self):
         for model, short, family in (("claude-opus-5-5", "Opus 5.5", "Opus"), ("claude-sonnet-5-5", "Sonnet 5.5", "Sonnet"),
-                                     ("gemini-3.8-flash", "Gemini Flash", "Gemini"), ("gemini-4-argon", "Gemini 4 Argon", "Gemini"),
+                                     ("gemini-helium", "Gemini Helium", "Gemini"), ("gemini-4-neon", "Gemini Neon", "Gemini"),
                                      (T.NV, "Nemotron 3.5", "Nemotron"), (T.ULTRA, "Nemotron 3 Ultra", "Nemotron"),
                                      ("gpt-5.4-mini", "GPT 5.4 mini", "GPT"), ("x-ai/grok-4.20", "Grok 4.20", "Grok")):
             self.assertEqual((D.short_model(model), D.model_family(model)), (short, family), model)
@@ -84,7 +84,7 @@ class Words(unittest.TestCase):
         self.assertRegex(at("last", buffet).words, r"^Opus 5\.5, \d{1,2} [A-Z][a-z]{2}$")  # older: the day
         self.assertRegex(at("rung:ag_claude", kylie).words, r"^Opus, back \d{1,2} [A-Z][a-z]{2}$")
         self.assertEqual(at("rung:ag_claude", kylie).status, D.RED)
-        self.assertEqual(at("rung:ag_gemini", kylie).words, "Gemini Flash")
+        self.assertEqual(at("rung:ag_gemini", kylie).words, "Gemini Helium")
         self.assertEqual(at("rung:nvidia", kylie).words, "Nemotron 3.5")
         self.assertEqual(at("extras", kylie).words, "Sonnet 5.5 (Claude)")
         self.assertEqual(at("vplace:terminal", kylie).words.split(",")[0], at("vplace:terminal", kylie).words)
@@ -332,8 +332,8 @@ class TheStandardLadderBox(unittest.IsolatedAsyncioTestCase):
             words = self.body(app)
             self.assertIn("[k] keep extras after rung 4 (selected)", words)
             self.assertNotIn("[x] drop extras (selected)", words)
-            self.assertIn("- before: 2a Opus 5.5 · 2b Gemini Flash · extra Sonnet 5.5 (Claude) · 4 Nemotron 3.5", words)
-            self.assertIn("+ after: 2a Opus 5.5 · 2b Gemini Flash · 3 GPT 5.4 mini · 4 Nemotron 3.5 · extra Sonnet 5.5 (Claude)",
+            self.assertIn("- before: 2a Opus 5.5 · 2b Gemini Helium · extra Sonnet 5.5 (Claude) · 4 Nemotron 3.5", words)
+            self.assertIn("+ after: 2a Opus 5.5 · 2b Gemini Helium · 3 GPT 5.4 mini · 4 Nemotron 3.5 · extra Sonnet 5.5 (Claude)",
                           words)
             await pilot.press("x")
             await pilot.pause()
@@ -341,7 +341,7 @@ class TheStandardLadderBox(unittest.IsolatedAsyncioTestCase):
             self.assertIn("[x] drop extras (selected)", words)
             self.assertNotIn("[k] keep extras after rung 4 (selected)", words)
             kylie = next(p for p in app.screen.plans["drop"] if p.name == "Kylie")
-            self.assertEqual(acd.ladder_words(kylie.after), "2a Opus 5.5 · 2b Gemini Flash · 3 GPT 5.4 mini · 4 Nemotron 3.5")
+            self.assertEqual(acd.ladder_words(kylie.after), "2a Opus 5.5 · 2b Gemini Helium · 3 GPT 5.4 mini · 4 Nemotron 3.5")
             self.assertIn("+ after: " + acd.ladder_words(kylie.after), words)
             self.assertEqual(words.count("extra Sonnet 5.5 (Claude)"), 1)       # only in her "before" now
             self.assertIn("takes Claude Sonnet 5.5 via Claude sub. off the list", words)

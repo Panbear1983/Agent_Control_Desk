@@ -26,11 +26,11 @@ from textual.widgets import OptionList
 AGY = F.AGY
 LIGHTNING = "nvidia/nemotron-3.5-lightning-30b-a3b"
 
-# matches tests/acdfix.config_yaml: backups AGY Claude Opus, AGY Gemini 3.8 Flash, NVIDIA (no ChatGPT rung)
+# matches tests/acdfix.config_yaml: backups AGY Claude Opus, AGY Gemini Helium, NVIDIA (no ChatGPT rung)
 BLUEPRINT = f'''
 [ladder]
 ag_claude = {{ provider = "{AGY}", model = "claude-sonnet-5-5" }}
-ag_gemini = {{ provider = "{AGY}", model = "gemini-3.8-flash" }}
+ag_gemini = {{ provider = "{AGY}", model = "gemini-helium" }}
 codex = {{ provider = "openai-codex", model = "gpt-5.4-mini" }}
 nvidia = {{ provider = "nvidia", model = "{LIGHTNING}" }}
 
@@ -49,8 +49,8 @@ ag_claude = "claude-opus-5-5"
 codex = false
 delegation = {{ provider = "anthropic", model = "claude-sonnet-5-5" }}
 vision = {{ provider = "anthropic", model = "claude-sonnet-5-5" }}
-delegation_spares = [{{ provider = "{AGY}", model = "gemini-3.8-flash" }}, {{ provider = "nvidia", model = "{LIGHTNING}" }}]
-vision_spares = [{{ provider = "{AGY}", model = "gemini-3.8-flash" }}]
+delegation_spares = [{{ provider = "{AGY}", model = "gemini-helium" }}, {{ provider = "nvidia", model = "{LIGHTNING}" }}]
+vision_spares = [{{ provider = "{AGY}", model = "gemini-helium" }}]
 
 [agents.tax_angel_esther]
 mode = "linear"
@@ -184,8 +184,8 @@ class OnTheDesk(unittest.IsolatedAsyncioTestCase):
             box = flat(app)
             for words in (f"Mark {D.service_name('anthropic')} out? (dry run)", "What moves:",
                           "Kylie (assistant): main model Claude Opus 5.5 via Claude sub. -> Claude Opus 5.5 via "
-                          "Antigravity", "helpers Claude Sonnet 5.5 via Claude sub. -> Gemini 3.8 Flash via Antigravity",
-                          "picture reading Claude Sonnet 5.5 via Claude sub. -> Gemini 3.8 Flash via Antigravity",
+                          "Antigravity", "helpers Claude Sonnet 5.5 via Claude sub. -> Gemini Helium via Antigravity",
+                          "picture reading Claude Sonnet 5.5 via Claude sub. -> Gemini Helium via Antigravity",
                           "Jarvis, Esther, Wanna Buffet: Linear fallback, nothing moves",
                           "The exact line changes (1 settings file)", "assistant/config.yaml:",
                           "+ provider: antigravity-subscription-directsdk",
@@ -211,7 +211,7 @@ class OnTheDesk(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(app.is_armed)
             await self.pick(app, pilot, f"out:{AGY}")
             box = flat(app)
-            self.assertIn("Kylie (assistant): backups Claude Opus 5.5 via Antigravity, then Gemini 3.8 Flash via "
+            self.assertIn("Kylie (assistant): backups Claude Opus 5.5 via Antigravity, then Gemini Helium via "
                           "Antigravity, then NVIDIA Nemotron 3.5 Lightning via NVIDIA -> NVIDIA Nemotron 3.5 "
                           "Lightning via NVIDIA", box)
             self.assertIn(f"Y = yes, mark {D.service_name(AGY)} out and write 1 settings file", box)

@@ -198,7 +198,7 @@ class TheConnector(unittest.TestCase):
             self.assertEqual((p.status, p.words), (colour, words), statuses)
         shared = S.signin_piece(cfg, None, {"providers": {"anthropic": {"x": 1}}})
         self.assertEqual((shared.status, shared.words), (S.GREY, "shared sign-in"), "found, but not confirmed for it")
-        agy = {"model": {"default": "gemini-4-argon", "provider": AGY}}
+        agy = {"model": {"default": "gemini-4-neon", "provider": AGY}}
         self.assertEqual(S.signin_piece({**agy, "plugins": {"enabled": [AGY]}}, None, None).status, S.GREY)
         off = S.signin_piece(agy, None, None)
         self.assertEqual((off.status, off.found), (S.RED, False))

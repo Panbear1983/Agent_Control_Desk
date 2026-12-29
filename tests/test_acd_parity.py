@@ -176,8 +176,8 @@ class TheAllowanceKeepsItsLastKnownNumbers(unittest.TestCase):
 
     def test_the_tree_shows_the_old_numbers_with_their_age_not_a_wrong_reason(self):
         w = F.make_world()
-        F.add_agent(w, "assistant", backups=[("gemini-3.8-flash", AGY)])
-        F.log(w, "assistant", F.turn(w.now - 30, "k1", "gemini-3.8-flash", AGY))
+        F.add_agent(w, "assistant", backups=[("gemini-helium", AGY)])
+        F.log(w, "assistant", F.turn(w.now - 30, "k1", "gemini-helium", AGY))
         clock = [w.now - 20 * 60]
         r = self.reader(clock, [(0, F.usage_json(clock[0] - 1, [("Gemini (Weekly)", 38.0, w.now + 86400)])), (0, GENERIC)])
         r.refresh({AGY: "assistant"})

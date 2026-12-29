@@ -57,13 +57,13 @@ class LoginHealth(unittest.TestCase):
         self.assertEqual(H.judge(AGY, ev, NOW).state, H.GOOD)   # the backup that answered is fine
 
     def test_provider_not_configured_also_means_no_sign_in(self):
-        ev = self.events(F.turn(NOW - 50, "s1", "gemini-3.8-flash", AGY), F.not_configured(NOW - 40, "s1"))
+        ev = self.events(F.turn(NOW - 50, "s1", "gemini-helium", AGY), F.not_configured(NOW - 40, "s1"))
         self.assertEqual(H.judge("anthropic", ev, NOW).kind, H.SIGNIN_DEAD)
 
     def test_a_used_up_allowance_is_not_a_dead_sign_in_and_carries_its_reset_time(self):
         ev = self.events(F.turn(NOW - 60, "s1", "claude-opus-5-5", AGY),
                          F.quota(NOW - 55, "s1", "claude-opus-5-5", resets="86h46m59s"),
-                         F.fallback(NOW - 54, "s1", "claude-opus-5-5", "gemini-3.8-flash", AGY))
+                         F.fallback(NOW - 54, "s1", "claude-opus-5-5", "gemini-helium", AGY))
         h = H.judge(AGY, ev, NOW)
         self.assertEqual((h.state, h.kind, h.model, h.needs_peter), (H.FAILING, H.ALLOWANCE_OUT, "claude-opus-5-5", False))
         self.assertAlmostEqual(h.reset_ts, NOW - 55 + 86 * 3600 + 46 * 60 + 59)
@@ -71,16 +71,16 @@ class LoginHealth(unittest.TestCase):
         words = D.service_view(h, NOW).words
         self.assertIn("the allowance for Claude Opus 5.5 is used up, resets in about 87 hours", words)
         self.assertIn("The sign-in itself works", words)
-        self.assertIn("Gemini 3.8 Flash there still answered", words)
+        self.assertIn("Gemini Helium there still answered", words)
 
     def test_an_allowance_whose_reset_time_has_passed_or_that_answered_since_is_good_again(self):
         gone = self.events(F.turn(NOW - 7300, "s1", "claude-opus-5-5", AGY),
                            F.quota(NOW - 7250, "s1", "claude-opus-5-5", resets="1h0m0s"),
-                           F.fallback(NOW - 7249, "s1", "claude-opus-5-5", "gemini-3.8-flash", AGY))
+                           F.fallback(NOW - 7249, "s1", "claude-opus-5-5", "gemini-helium", AGY))
         self.assertEqual(H.judge(AGY, gone, NOW).state, H.GOOD)
         back = self.events(F.turn(NOW - 600, "s1", "claude-opus-5-5", AGY),
                            F.quota(NOW - 590, "s1", "claude-opus-5-5"),
-                           F.fallback(NOW - 589, "s1", "claude-opus-5-5", "gemini-3.8-flash", AGY),
+                           F.fallback(NOW - 589, "s1", "claude-opus-5-5", "gemini-helium", AGY),
                            F.turn(NOW - 30, "s2", "claude-opus-5-5", AGY))
         self.assertEqual(H.judge(AGY, back, NOW).state, H.GOOD)
 
