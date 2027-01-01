@@ -1,0 +1,574 @@
+diff --git a/agent/runtime_session_store.py b/agent/runtime_session_store.py
+index f05c66459eb..043b36533e8 100644
+--- a/agent/runtime_session_store.py
++++ b/agent/runtime_session_store.py
+@@ -16,10 +16,20 @@ from pathlib import Path
+ import queue
+ import sys
+ import threading
++import time
+ from hermes_dir_acl import make_user_dir
+ 
+ logger = logging.getLogger(__name__)
+ 
++# One owner reply may take this long; past it the call's outcome is unknown (sent, not answered).
++RECEIPT_TIMEOUT_S = 20.0
++# A journal entry whose outcome is unknown is replayed (same sequence, same payload: the owner's
++# receipt table answers an exact retry with the original receipt) for at most this long after the
++# first unanswered send. Past it the owner counts as gone and the failure stays sticky.
++OWNER_WAIT_S = 120.0
++# Pause between replays, so an owner that refuses connections outright is not dialled in a loop.
++_REPLAY_PAUSE_S = 1.0
++
+ _worker_process = False
+ 
+ 
+@@ -47,6 +57,12 @@ class WorkerPersistenceError(RuntimeError):
+     pass
+ 
+ 
++class WorkerOutcomeUnknown(WorkerPersistenceError):
++    """A request reached the owner's socket but no reply came back (receipt timeout, or the link
++    closed after the send). The write may or may not have committed: only an exact replay of the
++    same journal entry may resolve it, never a fresh write."""
++
++
+ def _caller_summary(limit=8):
+     """module:function:line of the frames above this store (its own frames skipped), never
+     locals or argument values: best-effort callers swallow the guard's raise (#139029)."""
+@@ -183,6 +199,7 @@ class WorkerRPC:
+             self.request_id += 1
+             request_id = self.request_id
+             message = json.dumps({'jsonrpc': '2.0', 'id': request_id, 'method': method, 'params': params})
++            sent = False
+             try:
+                 link = self._connection()
+                 try:
+@@ -194,10 +211,16 @@ class WorkerRPC:
+                     self._drop()
+                     link = self._connection()
+                     link.send(request_id, message)
+-                response = link.receive(20)
+-            except BaseException:
+-                # Outcome unknown once sent: surface the error and never resend; the next call redials.
++                sent = True
++                response = link.receive(RECEIPT_TIMEOUT_S)
++            except BaseException as exc:
++                # Outcome unknown once sent: surface the error and never resend here; the next call
++                # redials. Only the store may replay, and only its journal entry (same sequence).
+                 self._drop()
++                if sent and isinstance(exc, (TimeoutError, ConnectionClosed, OSError)):
++                    raise WorkerOutcomeUnknown(
++                        'worker_receipt_timeout' if isinstance(exc, TimeoutError) else 'worker_link_lost'
++                    ) from exc
+                 raise
+             if 'error' in response:
+                 raise WorkerPersistenceError(response['error'].get('message', 'persistence_failed'))
+@@ -229,6 +252,9 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
+         self.max_bytes = max_bytes
+         self.lock = threading.RLock()
+         self.failure = None
++        # monotonic time of the first unanswered send of the pending entry, None when nothing is
++        # being resolved; only while it is set may a failure be cleared by replaying that entry.
++        self._unknown_since = None
+         self.path = Path(outbox_dir) / 'pending.json'
+         make_user_dir(self.path.parent, mode=0o700, parents=True, exist_ok=True)
+         if self.path.parent.is_symlink() or self.path.is_symlink():
+@@ -312,8 +338,15 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
+         if session_id != self.scope['session_id']:
+             raise WorkerPersistenceError('permission_denied')
+ 
+-    def _apply(self, operation, payload):
++    def _recover_unknown(self, patience_s=None):
++        """Resolve a pending entry left by an unanswered send before anything new is journaled:
++        the replay clears the failure on success; an owner gone past ``OWNER_WAIT_S`` stays sticky."""
++        if self.failure and self._unknown_since is not None and self.journal['pending']:
++            self.retry_pending(patience_s=patience_s)
++
++    def _apply(self, operation, payload, *, patience_s=None):
+         with self.lock:
++            self._recover_unknown(patience_s)
+             if self.failure:
+                 raise WorkerPersistenceError(self.failure)
+             if self.journal['pending']:
+@@ -328,15 +361,64 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
+                 self.failure = str(exc)
+                 raise
+             self.journal = candidate
+-            return self.retry_pending()[0]
++            return self.retry_pending(patience_s=patience_s)[0]
+ 
+-    def retry_pending(self):
++    def _replayable(self, exc):
++        """An unanswered send, or (while one is being resolved) an owner we cannot reach yet."""
++        if isinstance(exc, WorkerOutcomeUnknown):
++            return True
++        if self._unknown_since is None:
++            return False
++        from websockets.exceptions import WebSocketException
++        return (isinstance(exc, (OSError, TimeoutError, WebSocketException))
++                or (isinstance(exc, WorkerPersistenceError) and str(exc) in ('owner_unavailable',)))
++
++    def _send_entry(self, entry, patience_s):
++        """``worker.persist`` for one journal entry. An unknown outcome is replayed as the SAME
++        entry (same sequence, same payload) after a redial; the owner's receipt table returns the
++        original receipt for an exact retry, so a write that did land is never applied twice.
++        Bounded by ``OWNER_WAIT_S`` from the first unanswered send (and by ``patience_s``)."""
++        started = time.monotonic()
++        while True:
++            try:
++                result = self.rpc('worker.persist', **self.scope, **entry)
++            except Exception as exc:
++                if not self._replayable(exc):
++                    self._unknown_since = None  # the owner answered (or failed for real): sticky
++                    raise
++                now = time.monotonic()
++                if self._unknown_since is None:
++                    self._unknown_since = now
++                window_end = self._unknown_since + OWNER_WAIT_S
++                if now + _REPLAY_PAUSE_S >= window_end:
++                    self._unknown_since = None  # spent: sticky from here on
++                    logger.error('owner_unresponsive: %s (sequence %s) unanswered for %.0fs; giving up',
++                                 entry['operation'], entry['sequence'], OWNER_WAIT_S)
++                    raise WorkerPersistenceError(
++                        f'owner_unresponsive: no receipt for {entry["operation"]} within {OWNER_WAIT_S:.0f}s'
++                    ) from exc
++                if patience_s is not None and now + _REPLAY_PAUSE_S >= started + patience_s:
++                    # Still resolvable: the next call (or lease tick) replays this entry.
++                    if isinstance(exc, WorkerOutcomeUnknown):
++                        raise
++                    raise WorkerOutcomeUnknown(f'owner_unreachable: {exc}') from exc
++                logger.warning('%s for %s (sequence %s); replaying the same entry',
++                               exc, entry['operation'], entry['sequence'])
++                time.sleep(_REPLAY_PAUSE_S)
++                continue
++            if self._unknown_since is not None:
++                logger.warning('owner answered %s (sequence %s) after %.0fs of replay',
++                               entry['operation'], entry['sequence'], time.monotonic() - self._unknown_since)
++            self._unknown_since = None
++            return result
++
++    def retry_pending(self, patience_s=None):
+         with self.lock:
+             results = []
+             try:
+                 while self.journal['pending']:
+                     entry = self.journal['pending'][0]
+-                    result = self.rpc('worker.persist', **self.scope, **entry)
++                    result = self._send_entry(entry, patience_s)
+                     candidate = dict(self.journal, pending=self.journal['pending'][1:])
+                     candidate = self._compression_receipt_journal(candidate, result)
+                     self._save(candidate)
+@@ -389,8 +471,11 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
+             on_contended=on_contended)
+ 
+     def refresh_session_turn_lease(self, session_id, holder, *, ttl_seconds=300.0, patience_s=None):
++        # ``patience_s`` bounds this renewal's replays, so a slow owner costs the lease refresher
++        # a missed tick (DurableTurnLease.refresh_tick) instead of running past its authority.
+         self._session(session_id)
+-        return self._apply('turn.renew', {'holder': holder, 'ttl_seconds': ttl_seconds})['value']
++        return self._apply('turn.renew', {'holder': holder, 'ttl_seconds': ttl_seconds},
++                           patience_s=patience_s)['value']
+ 
+     def release_session_turn_lease(self, session_id, holder):
+         # DurableTurnLease retains its admission target across physical rotation.
+@@ -406,6 +491,7 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
+ 
+     def flush_token_counts(self, timeout=5.0):
+         with self.lock:
++            self._recover_unknown()
+             if self.failure:
+                 raise WorkerPersistenceError(self.failure)
+             if self.journal['pending']:
+@@ -493,5 +579,11 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
+         with self.lock:
+             try:
+                 self.flush_token_counts()
++            except Exception as exc:  # health: allow BLE001 -- logged; a close-time flush never replaces the run's outcome
++                # The outcome was decided before close: execution.finish (or the error that skipped
++                # it) already told the owner. A late best-effort write (title, usage) that the owner
++                # did not answer must not turn a finished run into a crash; its pending entry stays
++                # in the retained outbox for the owner's adoption path.
++                logger.warning('close-time flush failed (run outcome unchanged): %s', exc)
+             finally:
+                 self._outbox_owner.close()
+diff --git a/agent/turn_facade_lease.py b/agent/turn_facade_lease.py
+index e60d4ca45bb..cbbf43ee7a5 100644
+--- a/agent/turn_facade_lease.py
++++ b/agent/turn_facade_lease.py
+@@ -31,6 +31,14 @@ _REFRESH_WRITE_PATIENCE_S = 20.0
+ _REFRESH_EXPIRY_MARGIN_S = 2.0
+ 
+ 
++def _is_outcome_unknown(exc: BaseException) -> bool:
++    """A worker store's renewal the owner did not answer (agent.runtime_session_store.WorkerOutcomeUnknown).
++    Imported only for a non-lock error: an in-process SessionDB never raises it."""
++    from agent.runtime_session_store import WorkerOutcomeUnknown
++
++    return isinstance(exc, WorkerOutcomeUnknown)
++
++
+ class DurableTurnLease:
+     """An admitted session turn lease plus the periodic timers that keep it alive and watch the turn.
+ 
+@@ -239,15 +247,23 @@ class DurableTurnLease:
+                 return False
+             from hermes_state_errors import is_sqlite_lock_error
+ 
+-            if is_sqlite_lock_error(exc):
++            # A worker's renewal the owner did not answer in time is, like a lock, a missed tick:
++            # the store replays that same receipt on the next tick, inside the same authority.
++            if is_sqlite_lock_error(exc) or _is_outcome_unknown(exc):
+                 # The scheduler will not try again until one interval from now. If that attempt
+                 # could not finish before the row expiry, stop before a successor can claim it.
+                 if time.time() + self.refresh_interval + _REFRESH_EXPIRY_MARGIN_S >= self._authority_deadline:
+                     return self._stop_on_exhausted_authority()
+-                logger.warning(
+-                    "Session turn lease refresh hit a SQLite lock; will retry: %s",
+-                    self._current_session_id(),
+-                )
++                if is_sqlite_lock_error(exc):
++                    logger.warning(
++                        "Session turn lease refresh hit a SQLite lock; will retry: %s",
++                        self._current_session_id(),
++                    )
++                else:
++                    logger.warning(
++                        "Session turn lease refresh got no owner answer; will replay it: %s (%s)",
++                        self._current_session_id(), exc,
++                    )
+                 return None
+             logger.warning(
+                 "Failed to refresh session turn lease: %s", self._current_session_id(), exc_info=True,
+diff --git a/tests/agent/test_runtime_session_store.py b/tests/agent/test_runtime_session_store.py
+index 408d8291054..8cdd89706eb 100644
+--- a/tests/agent/test_runtime_session_store.py
++++ b/tests/agent/test_runtime_session_store.py
+@@ -24,8 +24,8 @@ def test_outbox_freezes_failed_payload_and_reopens_exclusively(tmp_path):
+         with pytest.raises(WorkerPersistenceError, match='offline'):
+             store.queue_token_counts('s', input_tokens=1)
+     finally:
+-        with pytest.raises(WorkerPersistenceError, match='offline'):
+-            store.close()
++        store.close()  # a close-time flush failure is logged, never raised (the run's outcome stands)
++        assert store._outbox_owner.closed
+     seen = []
+     def commit(method, **params):
+         seen.append(params)
+@@ -59,8 +59,8 @@ def test_outbox_capacity_failure_does_not_advance_or_discard(tmp_path):
+         assert store.path.read_bytes() == before
+         assert store.failure == 'outbox_full'
+     finally:
+-        with pytest.raises(WorkerPersistenceError, match='outbox_full'):
+-            store.close()
++        store.close()  # logged, never raised
++        assert store._outbox_owner.closed
+ 
+ 
+ def test_worker_turn_wait_callbacks_remain_local(tmp_path):
+diff --git a/tests/agent/test_worker_rpc_connection_reuse.py b/tests/agent/test_worker_rpc_connection_reuse.py
+index 4b1d2668ee6..e83a664d57b 100644
+--- a/tests/agent/test_worker_rpc_connection_reuse.py
++++ b/tests/agent/test_worker_rpc_connection_reuse.py
+@@ -137,14 +137,16 @@ def test_reconnects_with_a_fresh_ticket_after_the_owner_drops_it(owner, tmp_path
+ 
+ def test_in_flight_call_on_a_dropped_connection_fails_and_is_not_resent(owner, tmp_path):
+     from websockets.exceptions import ConnectionClosed
+-    from agent.runtime_session_store import WorkerRPC
++    from agent.runtime_session_store import WorkerOutcomeUnknown, WorkerRPC
+     rpc = WorkerRPC(tmp_path)
+     assert rpc('worker.persist') == {'n': 1}
+     owner.drop = 'before_reply'
+     started = time.monotonic()
+-    # The write may have landed: the caller sees the transport error (outcome unknown), never a silent retry.
+-    with pytest.raises(ConnectionClosed):
++    # The write may have landed: the caller sees the outcome as unknown (the transport error is its
++    # cause), never a silent retry. Only the store replays, and only its own journal entry.
++    with pytest.raises(WorkerOutcomeUnknown) as raised:
+         rpc('worker.persist')
++    assert isinstance(raised.value.__cause__, ConnectionClosed)
+     assert time.monotonic() - started < 5
+     assert owner.requests == ['worker.persist', 'worker.persist']
+     assert rpc('worker.persist') == {'n': 3}
+diff --git a/tests/agent/test_worker_rpc_slow_owner.py b/tests/agent/test_worker_rpc_slow_owner.py
+new file mode 100644
+index 00000000000..82100046afe
+--- /dev/null
++++ b/tests/agent/test_worker_rpc_slow_owner.py
+@@ -0,0 +1,276 @@
++"""A managed worker survives an owner that is slow to answer one persistence call.
++
++A send the owner does not answer within the receipt timeout has an unknown outcome. The store
++replays the SAME journal entry (same sequence, same payload) after a redial; the owner's receipt
++table answers an exact retry with the original receipt, so the write lands exactly once. An owner
++that never answers still ends the worker within ``OWNER_WAIT_S`` with a clear error, and a
++close-time flush never turns a finished run into a crash.
++
++The fake owner below is a real loopback WebSocket server with the receipt semantics of
++``hermes_state_runtime.apply_worker_receipt``: one write lock, an (execution, sequence) receipt
++table, and ``sequence == last + 1`` for a new entry.
++"""
++import json
++import threading
++import time
++from types import SimpleNamespace
++
++import pytest
++
++from agent.runtime_session_store import WorkerPersistenceError
++
++class _Owner:
++    def __init__(self):
++        self.lock = threading.Lock()          # the owner's state.db write lock
++        self.receipts = {}                    # sequence -> result (the receipt table)
++        self.applied = []                     # (sequence, operation) actually applied, in order
++        self.requests = []                    # every sequence that arrived, replays included
++        self.connections = 0
++        self.delay = {}                       # sequence -> seconds the first arrival holds the lock
++        self.silent = False                   # never answer anything (a wedged owner)
++
++    def persist(self, params):
++        sequence = params['sequence']
++        self.requests.append(sequence)
++        with self.lock:
++            delay = self.delay.pop(sequence, 0)
++            if delay:
++                time.sleep(delay)  # a stalled write transaction: everything queues behind it
++            if sequence in self.receipts:
++                return self.receipts[sequence]
++            last = max(self.receipts, default=0)
++            if sequence != last + 1:
++                raise ValueError('invalid_params')
++            self.applied.append((sequence, params['operation']))
++            payload = params['payload']
++            if params['operation'] == 'transcript.append':
++                result = {'count': len(payload['messages']), 'annotations': [{} for _ in payload['messages']]}
++            else:
++                result = {'value': True}
++            self.receipts[sequence] = result
++            return result
++
++
++@pytest.fixture
++def owner(monkeypatch):
++    from websockets.sync.server import serve
++    from hermes_cli import gateway_client, gateway_runtime
++    import hermes_cli.gateway_runtime_discovery as discovery
++
++    state = _Owner()
++
++    def handler(ws):
++        state.connections += 1
++        for raw in ws:
++            request = json.loads(raw)
++            if state.silent:
++                continue
++            # Each request is served on its own thread, like asyncio.to_thread on the owner: a
++            # stalled one does not stop the connection (or a replay on a new one) being read.
++            def serve_one(request=request):
++                try:
++                    result = state.persist(request['params'])
++                    reply = {'jsonrpc': '2.0', 'id': request['id'], 'result': result}
++                except ValueError as exc:
++                    reply = {'jsonrpc': '2.0', 'id': request['id'], 'error': {'code': -32000, 'message': str(exc)}}
++                try:
++                    ws.send(json.dumps(reply))
++                except Exception:  # the worker gave up on this link; its replay gets the receipt
++                    pass
++            threading.Thread(target=serve_one, daemon=True).start()
++
++    with serve(handler, '127.0.0.1', 0, subprotocols=['hermes-gateway-v1']) as server:
++        threading.Thread(target=server.serve_forever, daemon=True).start()
++        endpoint = SimpleNamespace(api_origin=f'http://127.0.0.1:{server.socket.getsockname()[1]}',
++                                   control_home=None)
++        monkeypatch.setattr(gateway_runtime, 'discover_gateway_endpoint',
++                            lambda home, timeout: SimpleNamespace(state='ready', endpoint=endpoint))
++        monkeypatch.setattr(discovery, 'query_identify', lambda home, timeout: {'pid': -1})
++        monkeypatch.setattr(gateway_client, '_session_ticket', lambda home, endpoint, purpose: 'ticket')
++        try:
++            yield state
++        finally:
++            server.shutdown()
++
++
++SCOPE = {'session_id': 's', 'execution_id': 'w', 'epoch': 1, 'generation': 1}
++
++
++def _store(tmp_path):
++    from agent.runtime_session_store import RuntimeSessionStore, WorkerRPC
++    rpc = WorkerRPC(tmp_path)
++    return rpc, RuntimeSessionStore(rpc, SCOPE, tmp_path / 'outbox')
++
++
++def test_reply_25s_late_is_resolved_by_replay_and_applied_once(owner, tmp_path):
++    """Real numbers: the receipt timeout stays 20 s and the owner holds the write for 25 s."""
++    from agent import runtime_session_store as store_module
++    assert store_module.RECEIPT_TIMEOUT_S == 20.0
++    rpc, store = _store(tmp_path)
++    try:
++        owner.delay[1] = 25.0
++        started = time.monotonic()
++        assert store.append_messages_batch('s', [{'role': 'user', 'content': 'hello'}]) == 1
++        waited = time.monotonic() - started
++        assert 24.0 <= waited < 60.0
++        # The rest of the run carries on: a lease renewal, more transcript, the finish.
++        assert store.refresh_session_turn_lease('s', 'holder', patience_s=20.0) is True
++        assert store.append_messages_batch('s', [{'role': 'assistant', 'content': 'done'}]) == 1
++        assert store.flush_token_counts() is True
++        store.finish()
++        assert store.failure is None and store.journal['pending'] == []
++    finally:
++        store.close()
++        rpc.close()
++    # The delayed write was sent twice (original + replay) but applied exactly once.
++    assert owner.requests.count(1) == 2
++    assert [seq for seq, _ in owner.applied] == [1, 2, 3, 4]
++    assert [op for _, op in owner.applied] == ['transcript.append', 'turn.renew', 'transcript.append',
++                                               'execution.finish']
++    assert owner.connections >= 2  # the replay went out on a fresh connection
++
++
++def test_dead_owner_ends_the_worker_within_the_cap(owner, tmp_path, monkeypatch):
++    from agent import runtime_session_store as store_module
++    monkeypatch.setattr(store_module, 'RECEIPT_TIMEOUT_S', 0.5)
++    monkeypatch.setattr(store_module, 'OWNER_WAIT_S', 3.0)
++    monkeypatch.setattr(store_module, '_REPLAY_PAUSE_S', 0.1)
++    owner.silent = True
++    rpc, store = _store(tmp_path)
++    try:
++        started = time.monotonic()
++        with pytest.raises(WorkerPersistenceError, match='owner_unresponsive'):
++            store.append_messages_batch('s', [{'role': 'user', 'content': 'hello'}])
++        assert time.monotonic() - started < 3.0 + 0.5 + 2.0  # the cap plus one last receipt wait
++        assert owner.applied == [] and len(owner.requests) == 0
++        # Sticky from here on: no further replays, every later call fails at once.
++        started = time.monotonic()
++        with pytest.raises(WorkerPersistenceError, match='owner_unresponsive'):
++            store.refresh_session_turn_lease('s', 'holder', patience_s=20.0)
++        with pytest.raises(WorkerPersistenceError, match='owner_unresponsive'):
++            store.finish()
++        assert time.monotonic() - started < 0.5
++    finally:
++        store.close()  # logs the failure; never raises
++        rpc.close()
++
++
++def test_missed_renewal_is_a_missed_tick_then_replayed(owner, tmp_path, monkeypatch):
++    """The lease refresher's patience bounds one renewal; the unanswered renewal is a missed tick
++    (like a SQLite lock), not a lost lease, and the next tick replays that same receipt first."""
++    from agent import runtime_session_store as store_module
++    from agent import turn_facade_lease
++    from agent.turn_facade_lease import DurableTurnLease
++    monkeypatch.setattr(store_module, 'RECEIPT_TIMEOUT_S', 0.5)
++    monkeypatch.setattr(store_module, '_REPLAY_PAUSE_S', 0.1)
++    monkeypatch.setattr(turn_facade_lease, '_REFRESH_WRITE_PATIENCE_S', 0.5)
++    rpc, store = _store(tmp_path)
++    interrupts = []
++    try:
++        owner.delay[1] = 1.5
++        lease = DurableTurnLease(SimpleNamespace(), store, 's', 'holder')
++        monkeypatch.setattr(lease, '_interrupt_turn', interrupts.append)
++        before = lease._authority_deadline
++        assert lease.refresh_tick() is None  # patience 0.5 s < the owner's 1.5 s: a missed tick
++        assert interrupts == [] and lease._authority_deadline == before  # no unproven renewal
++        assert store.failure == 'worker_receipt_timeout' and store._unknown_since is not None
++        time.sleep(1.2)
++        assert lease.refresh_tick() is None  # replays sequence 1, then renews as sequence 2
++        assert store.failure is None and interrupts == [] and lease._authority_deadline > before
++    finally:
++        store.close()
++        rpc.close()
++    assert [seq for seq, _ in owner.applied] == [1, 2]
++    assert owner.requests.count(1) == 2
++
++
++def test_close_time_flush_timeout_keeps_a_finished_run_successful(tmp_path, monkeypatch, caplog):
++    """A late best-effort write after execution.finish (the auto-title thread, a usage row) that
++    the owner never answers used to raise from close() and book a finished run as crashed."""
++    from agent import runtime_session_store as store_module
++    from agent.runtime_session_store import RuntimeSessionStore, WorkerOutcomeUnknown
++    monkeypatch.setattr(store_module, 'OWNER_WAIT_S', 0.3)
++    monkeypatch.setattr(store_module, '_REPLAY_PAUSE_S', 0.05)
++    finished = threading.Event()
++
++    def rpc(method, **params):
++        if finished.is_set():
++            raise WorkerOutcomeUnknown('worker_receipt_timeout')
++        if params['operation'] == 'execution.finish':
++            finished.set()
++        return {'value': True}
++
++    store = RuntimeSessionStore(rpc, SCOPE, tmp_path / 'outbox')
++    assert store.flush_token_counts() is True
++    store.finish()
++    with pytest.raises(WorkerPersistenceError, match='owner_unresponsive'):
++        store.queue_token_counts('s', input_tokens=1)  # the late write: no answer within the cap
++    caplog.set_level('WARNING', logger='agent.runtime_session_store')
++    store.close()  # must not raise: the run already finished
++    assert 'close-time flush failed (run outcome unchanged)' in caplog.text
++    assert store._outbox_owner.closed
++
++
++def test_execute_returns_normally_when_the_close_time_flush_times_out(tmp_path, monkeypatch):
++    """execute() ends in store.close(); main() maps any exception out of execute() to exit 1.
++    Real store, a late write after the finish that the owner never answers: execute still returns."""
++    from agent import managed_worker as worker
++    from agent import runtime_session_store as store_module
++    from agent.runtime_session_store import RuntimeSessionStore, WorkerOutcomeUnknown
++    from tests.gateway.test_managed_turn_contract import assignment
++    monkeypatch.setattr(store_module, 'OWNER_WAIT_S', 0.2)
++    monkeypatch.setattr(store_module, '_REPLAY_PAUSE_S', 0.05)
++    events, stores = [], []
++    finished = threading.Event()
++
++    class RPC:
++        def __init__(self, home): pass
++        def __call__(self, method, **params):
++            if method == 'worker.adopt':
++                return {'owner_epoch': 1}
++            if finished.is_set():
++                raise WorkerOutcomeUnknown('worker_receipt_timeout')
++            if params['operation'] == 'execution.finish':
++                finished.set()
++            return {'value': True}
++        def close(self): events.append('rpc.close')
++
++    class Store(RuntimeSessionStore):
++        def __init__(self, rpc, scope, outbox, adopted):
++            super().__init__(rpc, scope, tmp_path / 'outbox')
++            stores.append(self)
++        def get_messages_as_conversation(self, sid): return []
++
++    class Agent:
++        def __init__(self, **kwargs):
++            self.session_prompt_tokens = self.session_completion_tokens = 0
++        def run_conversation(self, text, **kwargs):
++            return {'final_response': 'ok', 'completed': True}
++
++    class Controls:
++        def __init__(self, *args):
++            self.stopped, self.finish = threading.Event(), threading.Event()
++            self.finish.set()
++        def approval(self, data): pass
++        def clarify(self, questions): pass
++
++    def send(kind, **payload):
++        events.append(kind)
++        if kind == 'finished':
++            # The auto-title / usage thread writing after the finish, unanswered by the owner.
++            with pytest.raises(WorkerPersistenceError):
++                stores[0].queue_token_counts(stores[0].scope['session_id'], input_tokens=1)
++
++    frame, _ = assignment(tmp_path, monkeypatch)
++    monkeypatch.setattr(worker, 'bind_worker_policy', lambda frame: None)
++    monkeypatch.setattr(worker, 'discover_profile_mcp', lambda policy: None)
++    monkeypatch.setattr(worker, 'retire_agent', lambda agent: None)
++    monkeypatch.setattr(worker, 'WorkerControls', Controls)
++    monkeypatch.setattr('agent.runtime_session_store.WorkerRPC', RPC)
++    monkeypatch.setattr('agent.runtime_session_store.RuntimeSessionStore', Store)
++    monkeypatch.setattr('tools.process_registry.process_registry.recover_from_checkpoint', lambda: None)
++    monkeypatch.setattr('run_agent.AIAgent', Agent)
++    monkeypatch.setattr('agent.title_generator.wait_for_title_upgrades', lambda: None)
++    worker.execute(frame, SimpleNamespace(send=send))  # raised WorkerPersistenceError before the fix
++    assert events[-2:] == ['finished', 'rpc.close']
++    assert stores[0]._outbox_owner.closed

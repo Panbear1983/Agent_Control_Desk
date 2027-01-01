@@ -1,0 +1,287 @@
+diff --git a/tests/tools/test_voice_onair_deaf.py b/tests/tools/test_voice_onair_deaf.py
+new file mode 100644
+index 0000000..90cb6cb
+--- /dev/null
++++ b/tests/tools/test_voice_onair_deaf.py
+@@ -0,0 +1,155 @@
++"""Local patch voice-onair-deaf (Agent_Control_Desk, 2027-01-01): the recorder is deaf while another voice is on air.
++
++Peter's Mac plays every voice through the Voice Desk speech line, which writes
++$VOICE_DESK_STATE/speech/onair.json while a voice really plays. Another session's spoken report was
++transcribed as Peter's turn in Kylie's window, so while the marker says "playing" (its player alive),
++and ONAIR_TAIL_SECONDS after it ended, AudioRecorder drops what it hears; an utterance interrupted by
++such a stretch keeps only what came after it. No marker = plain Hermes behaviour.
++"""
++import json
++import os
++import time
++import wave
++
++import numpy as np
++import pytest
++
++import tools.voice_mode as vm
++from tools.voice_mode import AudioRecorder
++
++RATE = 16000
++BLOCK = 480  # 30 ms
++
++
++@pytest.fixture
++def onair(tmp_path, monkeypatch):
++    """Write the on-air marker the speech line would write; returns a setter."""
++    monkeypatch.setenv("VOICE_DESK_STATE", str(tmp_path))
++    monkeypatch.setattr(vm, "ONAIR_CHECK_SECONDS", 0.0)   # every block reads the file (no cache in tests)
++    (tmp_path / "speech").mkdir()
++    path = tmp_path / "speech" / "onair.json"
++
++    def set_marker(playing, pid=None, end=None):
++        path.write_text(json.dumps({"playing": playing, "owner": "claude", "pid": os.getpid() if pid is None else pid,
++                                    "since": time.time(), "end": end}))
++    return set_marker
++
++
++class _Clock:
++    """Stands in for tools.voice_mode's `time`: monotonic moves 30 ms per fed block, wall time is real."""
++
++    def __init__(self):
++        self.t = 1000.0
++
++    def monotonic(self):
++        return self.t
++
++    @staticmethod
++    def time():
++        return time.time()
++
++    def __getattr__(self, name):                          # strftime and the rest: the real module
++        return getattr(time, name)
++
++
++_CLOCKS = {}
++
++
++def _recorder(monkeypatch, tmp_path):
++    monkeypatch.setattr(vm, "_import_audio", lambda: (None, np))
++    monkeypatch.setattr(vm, "_TEMP_DIR", str(tmp_path / "wav"))
++    clock = _Clock()
++    monkeypatch.setattr(vm, "time", clock)
++    rec = AudioRecorder()
++    rec._sample_rate = RATE
++    rec._start_time = clock.monotonic()
++    rec._recording = True
++    rec._on_silence_stop = lambda: None
++    _CLOCKS[id(rec)] = clock
++    return rec
++
++
++def _clock(rec):
++    return _CLOCKS[id(rec)]
++
++
++def _feed(rec, seconds, level=3000):
++    block = np.full((BLOCK, 1), level, dtype=np.int16)
++    for _ in range(int(seconds * RATE / BLOCK)):
++        rec._on_audio_block(np, block)
++        _clock(rec).t += BLOCK / RATE
++
++
++def _frames_in(path):
++    with wave.open(path, "rb") as w:
++        return w.getnframes()
++
++
++def test_no_marker_is_plain_hermes(tmp_path, monkeypatch):
++    monkeypatch.setenv("VOICE_DESK_STATE", str(tmp_path / "nothing-here"))
++    assert vm.voice_on_air() is False
++    rec = _recorder(monkeypatch, tmp_path)
++    _feed(rec, 1.0)
++    wav = rec._stop_capture()
++    assert wav is not None and _frames_in(wav) == int(1.0 * RATE / BLOCK) * BLOCK
++
++
++def test_marker_rules(onair):
++    onair(True)
++    assert vm.voice_on_air() is True                      # playing, player alive
++    onair(True, pid=999_999_9)
++    assert vm.voice_on_air() is False                     # left behind by a player that died
++    onair(False, end=time.time() - 0.2)
++    assert vm.voice_on_air() is True                      # inside the echo tail
++    onair(False, end=time.time() - vm.ONAIR_TAIL_SECONDS - 0.1)
++    assert vm.voice_on_air() is False                     # tail over
++
++
++def test_unreadable_marker_is_not_deaf(tmp_path, monkeypatch):
++    monkeypatch.setenv("VOICE_DESK_STATE", str(tmp_path))
++    (tmp_path / "speech").mkdir()
++    (tmp_path / "speech" / "onair.json").write_text("{half-writ")
++    assert vm.voice_on_air() is False
++
++
++def test_loud_stream_while_another_voice_plays_gives_no_utterance(onair, monkeypatch, tmp_path):
++    onair(True)
++    rec = _recorder(monkeypatch, tmp_path)
++    _feed(rec, 2.0)
++    assert rec._has_spoken is False                       # the other voice never counted as speech
++    assert rec._stop_capture() is None                    # nothing is handed to speech-to-text
++
++
++def test_utterance_cut_by_a_deaf_stretch_keeps_only_what_came_after(onair, monkeypatch, tmp_path):
++    onair(False, end=time.time() - 5)                     # quiet Mac
++    rec = _recorder(monkeypatch, tmp_path)
++    _feed(rec, 1.0)                                       # heard before the other voice: dropped
++    assert rec._has_spoken is True
++    onair(True)
++    _feed(rec, 0.5)                                       # the other voice: dropped
++    assert rec._has_spoken is False
++    onair(False, end=time.time() - 5)                     # over, tail passed
++    _feed(rec, 0.6)                                       # the user's words after it: kept
++    wav = rec._stop_capture()
++    assert wav is not None
++    assert _frames_in(wav) == int(0.6 * RATE / BLOCK) * BLOCK
++
++
++def test_wait_for_speech_starts_over_after_a_deaf_stretch(onair, monkeypatch, tmp_path):
++    onair(True)
++    rec = _recorder(monkeypatch, tmp_path)
++    rec._max_wait = 15.0
++    rec._start_time = _clock(rec).t - 20                  # 20 s into the take, all of it another voice
++    _feed(rec, 0.1)
++    onair(False, end=time.time() - 5)
++    assert rec._should_auto_stop(0, _clock(rec).t) is False       # not "no speech within 15 s" yet
++    assert rec._should_auto_stop(0, _clock(rec).t + 16) is True
++
++
++def test_without_a_marker_the_wait_for_speech_is_unchanged(tmp_path, monkeypatch):
++    monkeypatch.setenv("VOICE_DESK_STATE", str(tmp_path / "nothing-here"))
++    rec = _recorder(monkeypatch, tmp_path)
++    rec._max_wait = 15.0
++    rec._start_time = _clock(rec).t - 20
++    _feed(rec, 0.03, level=0)
++    assert rec._should_auto_stop(0, _clock(rec).t) is True
+diff --git a/tools/voice_mode.py b/tools/voice_mode.py
+index 0d63934..d8579a2 100644
+--- a/tools/voice_mode.py
++++ b/tools/voice_mode.py
+@@ -38,6 +38,54 @@ SILENCE_DURATION_SECONDS = 3.0  # continuous silence before auto-stop
+ _TEMP_DIR = os.path.join(tempfile.gettempdir(), "hermes_voice")
+ 
+ 
++# ── Another voice on air (local patch, Agent_Control_Desk voice-onair-deaf, 2027-01-01) ──
++# Every voice on Peter's Mac goes through the Voice Desk speech line (~/bin/afplay -> speechq.py), which
++# writes ~/.voice_desk/speech/onair.json while a voice really plays:
++#   {"playing": true|false, "owner": ..., "pid": <player>, "since": t, "end": t|null}
++# While it says so (its player still alive), and ONAIR_TAIL_SECONDS after it ended, this window's
++# recorder drops what the microphone hears, so another session's spoken reply (or this window's own)
++# never becomes the user's turn. No file, or one that cannot be read = not deaf (a plain Hermes).
++ONAIR_TAIL_SECONDS = 1.0
++ONAIR_CHECK_SECONDS = 0.05  # the file is read at most this often from the audio callback
++
++
++def _onair_path() -> str:
++    base = os.environ.get("VOICE_DESK_STATE") or os.path.join(os.path.expanduser("~"), ".voice_desk")
++    return os.path.join(base, "speech", "onair.json")
++
++
++def _pid_alive(pid: int) -> bool:
++    if pid <= 0:
++        return False
++    try:
++        os.kill(pid, 0)
++    except ProcessLookupError:
++        return False
++    except PermissionError:
++        return True
++    except OSError:
++        return False
++    return True
++
++
++def voice_on_air(now: Optional[float] = None) -> bool:
++    """True while another voice plays on this Mac, or less than ONAIR_TAIL_SECONDS after it ended.
++    A marker left behind by a player that died counts as not playing. Never raises."""
++    try:
++        import json
++        with open(_onair_path(), encoding="utf-8") as fh:
++            marker = json.load(fh)
++        if not isinstance(marker, dict):
++            return False
++        if marker.get("playing") and _pid_alive(int(marker.get("pid") or 0)):
++            return True
++        end = marker.get("end")
++        now = time.time() if now is None else now
++        return end is not None and now < float(end) + ONAIR_TAIL_SECONDS
++    except Exception:
++        return False
++
++
+ # ── Lazy audio imports ──
+ # Never imported at module level: crashes headless environments (SSH, Docker,
+ # WSL, no PortAudio).
+@@ -791,6 +839,11 @@ class AudioRecorder(_RecorderBase):
+         # Hard cap, wired from voice.max_recording_seconds by the CLI before each recording; 0 = none.
+         self._max_recording_seconds: float = 0.0
+         self._peak_rms: int = 0  # for the speech-presence check in stop()
++        # local patch (voice-onair-deaf): another voice on air makes the mic deaf (voice_on_air())
++        self._deaf: bool = False
++        self._deaf_checked_at: float = 0.0
++        self._listen_since: float = 0.0  # the wait for speech (_max_wait) starts over after a deaf stretch
++        self._live_fed: bool = False
+         self._reset_detection_state()
+ 
+     def _reset_detection_state(self) -> None:
+@@ -851,7 +904,7 @@ class AudioRecorder(_RecorderBase):
+             elif now - self._silence_start >= self._silence_duration:
+                 logger.info("Silence detected (%.1fs), auto-stopping", self._silence_duration)
+                 return True
+-        elif not self._has_spoken and elapsed >= self._max_wait:
++        elif not self._has_spoken and now - max(self._start_time, self._listen_since) >= self._max_wait:
+             logger.info("No speech within %.0fs, auto-stopping", self._max_wait)
+             return True
+         if self._max_duration_reached(elapsed):
+@@ -873,11 +926,37 @@ class AudioRecorder(_RecorderBase):
+                 logger.error("Silence callback failed: %s", e, exc_info=True)
+         threading.Thread(target=_safe_cb, daemon=True).start()
+ 
++    def _mic_deaf(self, now: float) -> bool:
++        """(local patch) Is another voice on air? Read at most every ONAIR_CHECK_SECONDS."""
++        if now - self._deaf_checked_at >= ONAIR_CHECK_SECONDS or now < self._deaf_checked_at:
++            self._deaf_checked_at = now
++            self._deaf = voice_on_air()
++        return self._deaf
++
++    def _drop_heard(self, now: float) -> None:
++        """(local patch) Another voice is on air: nothing heard before or during it is the user's, so the
++        take starts over after it (speech seen before it no longer counts; the wait for speech restarts)."""
++        with self._lock:
++            self._frames = []
++        self._current_rms = 0
++        self._peak_rms = 0
++        self._reset_detection_state()
++        self._listen_since = now
++        if self._live_fed:  # the live transcript already heard the other voice: the WAV is used instead
++            live = self._detach_live()
++            self._live_fed = False
++            if live is not None:
++                threading.Thread(target=live.cancel, daemon=True, name="voice-live-cancel").start()
++
+     def _on_audio_block(self, np, indata) -> None:
++        if self._mic_deaf(time.monotonic()):
++            self._drop_heard(time.monotonic())
++            return
+         self._frames.append(indata.copy())
+         live = self._live
+         if live is not None:
+             live.push_audio(indata.tobytes())
++            self._live_fed = True
+         rms = int(_rms(np, indata))
+         self._current_rms = rms
+         self._peak_rms = max(self._peak_rms, rms)
+@@ -961,6 +1040,7 @@ class AudioRecorder(_RecorderBase):
+             self._reset_detection_state()
+             self._peak_rms = 0
+             self._current_rms = 0
++            self._listen_since, self._live_fed, self._deaf_checked_at = 0.0, False, 0.0
+             self._on_silence_stop = on_silence_stop
+         self._sample_rate = _default_input_samplerate(sd)
+         self._ensure_stream()
