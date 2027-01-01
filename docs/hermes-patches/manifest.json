@@ -217,6 +217,26 @@
           "def _mic_unavailable(error: Exception) -> RuntimeError:"
         ]
       ]
+    },
+    {
+      "id": "worker-slow-owner",
+      "diff": "worker-slow-owner-20270101.diff",
+      "runs_in": "cli",
+      "summary": "Kanban / managed workers no longer die when the gateway is slow to answer one save (worker_receipt_timeout, 44 crashes by 2027-01-01): an unanswered save is replayed as the same numbered entry after a redial (the gateway's receipt table answers an exact replay with the original receipt, so it lands once), for at most 120 s from the first unanswered send, then the worker stops with owner_unresponsive; an unanswered lease renewal is a missed tick like a database lock; the close-time token flush is logged, never a crash. Runs in each new worker process at spawn, no gateway restart needed (t_12c492fd, 2027-01-01)",
+      "markers": [
+        [
+          "agent/runtime_session_store.py",
+          "class WorkerOutcomeUnknown(WorkerPersistenceError):"
+        ],
+        [
+          "agent/runtime_session_store.py",
+          "logger.warning('close-time flush failed (run outcome unchanged): %s', exc)"
+        ],
+        [
+          "agent/turn_facade_lease.py",
+          "def _is_outcome_unknown(exc: BaseException) -> bool:"
+        ]
+      ]
     }
   ]
 }
