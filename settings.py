@@ -245,6 +245,11 @@ SIGN_OFF = "Okay, talk later."
 # Speech from anything else on this Mac (the Claude Stop hook, Hermes voice mode, kokoro) plays
 # through these programs; while one runs the listener is deaf, so it can never hear itself.
 FOREIGN_PLAYERS = ("afplay", "say")
+# 2027-01-01: the pause gate (speechq gate.json) closes while ANY Hermes window's own mic is open (its voice bar
+# shows recording / transcribing), not only the handed one. Looked at this often; a look older than the stale
+# limit is not believed (a hung herdr read never keeps the gate shut).
+WINDOW_MIC_POLL_SEC = 1.0
+WINDOW_MIC_STALE_SEC = 3.0
 FOLLOW_UP_SEC = 10             # after a bare name ("Jarvis?" -> "Jarvis here.") the question needs no name for this long
 # Peter 2026-10-25: "hey Claude" + a long question in one breath was cut at 20 s and lost; the
 # name comes first, but the question after it can be long, so asleep records as long as awake.

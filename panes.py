@@ -328,6 +328,12 @@ def state(pane: str, confirm_off: bool = True) -> str:
     return _look(pane, confirm_off)[0]
 
 
+def quick_state(pane: str) -> str:
+    """One read of the voice bar, no retries and no "off" double-check: cheap enough to ask of every Hermes
+    window once a second (the listener's pause gate only needs recording / transcribing from it)."""
+    return state_of(screen_tail(pane, lines=STATE_LINES))
+
+
 VERDICT_LINES = 32               # the stop-phrase line sits ~12 rows above the input box in a narrow window
 
 

@@ -24,6 +24,7 @@ What is here (in the order they are applied, as in `manifest.json`):
 | voice-rearm-after-stop | a spoken stop phrase re-arms voice instead of switching it off | yes, critical |
 | terminal-voice-switch | Hermes windows follow the desk's voice switch | yes, critical |
 | voice-mic-recovery | Ctrl+B no longer hangs when the Mac's audio driver is stuck | yes, critical |
+| voice-onair-deaf | a Hermes window's mic is deaf while any voice plays on the Mac (and 1 s after), so another session's spoken reply never becomes Peter's turn (2027-01-01) | yes, critical |
 
 Differences from the backup folder: none, except that one test file inside `gateway-live-voice-mode` used a
 real Telegram chat number; here it is the made-up `1000000001` (the patch still applies the same way, it only

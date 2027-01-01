@@ -237,6 +237,22 @@
           "def _is_outcome_unknown(exc: BaseException) -> bool:"
         ]
       ]
+    },
+    {
+      "id": "voice-onair-deaf",
+      "diff": "voice-onair-deaf-20270101.diff",
+      "runs_in": "cli",
+      "summary": "Hermes terminal windows: the window's microphone is deaf while any voice plays on this Mac and 1 s after (the Voice Desk speech line's ~/.voice_desk/speech/onair.json; a marker left by a dead player or no file = not deaf); what was heard before such a stretch is dropped and the wait for speech starts over after it, so another session's spoken reply never becomes Peter's turn (Kylie's window 2027-01-01)",
+      "markers": [
+        [
+          "tools/voice_mode.py",
+          "def voice_on_air(now: Optional[float] = None) -> bool:"
+        ],
+        [
+          "tools/voice_mode.py",
+          "self._drop_heard(time.monotonic())"
+        ]
+      ]
     }
   ]
 }

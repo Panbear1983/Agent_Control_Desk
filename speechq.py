@@ -22,6 +22,14 @@ It takes a ticket and waits its turn, then plays the file with the real /usr/bin
     records), only for another agent's floor, so a window never starts recording mid-reply.
 Voice Desk's own lines (listener.py) take the same lock. Touch ~/.voice_desk/speech/off to let
 every afplay play straight through again; delete ~/bin/afplay to remove the stand-in entirely.
+
+On air (2027-01-01, after another session's spoken report was typed into Kylie's window as Peter's
+words): while a voice really plays, speech/onair.json says so, for every microphone on this Mac:
+    {"playing": true, "owner": "<who>", "pid": <the real player>, "since": t, "end": null}
+and once it is over {"playing": false, ..., "end": t}. Written around the real player only (never
+while a ticket waits, never for a record beep). mic_deaf() is the one rule every mic follows: deaf
+while a voice plays (its player still alive) and ECHO_TAIL_SEC after it ended. The Hermes windows'
+recorder reads the same file (docs/hermes-patches voice-onair-deaf); the listener's deaf() too.
 """
 from __future__ import annotations
 
@@ -64,10 +72,39 @@ NAME_GAP_SEC = 30.0             # "Kylie here" if another agent spoke less than 
 POLL_SEC = 0.05
 STALE_TICKET_SEC = 600.0
 REAL_AFPLAY = os.environ.get("VOICE_DESK_REAL_AFPLAY", "/usr/bin/afplay")
+ONAIR = "onair.json"            # a voice is playing right now (every mic on this Mac is deaf for it)
+ECHO_TAIL_SEC = 1.0             # deaf this long after a voice ended (room echo; = settings.ECHO_TAIL_SEC)
 
 
 def state_dir() -> Path:
     return Path(os.environ.get("VOICE_DESK_STATE", Path.home() / ".voice_desk"))
+
+
+def read_onair(root: Optional[Path] = None) -> Optional[dict]:
+    """The on-air marker, or None (no file, half-written, not a dict)."""
+    try:
+        data = json.loads(((Path(root) if root else state_dir() / "speech") / ONAIR).read_text())
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def mic_deaf(now: Optional[float] = None, tail: float = ECHO_TAIL_SEC, root: Optional[Path] = None,
+             marker: Optional[dict] = None) -> bool:
+    """Must a microphone ignore what it hears right now? True while a voice plays (and its player
+    is still alive: a marker left behind by a killed player counts as not playing) and for `tail`
+    seconds after it ended. No marker, or one that cannot be read = not deaf. `now` is wall time."""
+    m = marker if marker is not None else read_onair(root)
+    if not m:
+        return False
+    now = time.time() if now is None else now
+    try:
+        if m.get("playing") and _alive(int(m.get("pid") or 0)):
+            return True
+        end = m.get("end")
+        return end is not None and now < float(end) + tail
+    except (TypeError, ValueError):
+        return False
 
 
 # -- the decisions (pure: tests drive them with a simulated clock) --------------------------------
@@ -270,6 +307,31 @@ class Station:
     def gate(self) -> Optional[dict]:
         return self._read("gate.json")
 
+    # the on-air marker: a voice is really playing (every mic on this Mac is deaf for it, mic_deaf())
+    def on_air(self, owner: str, pid: int) -> None:
+        """The real player has started. A write that fails never stops the voice."""
+        try:
+            self._write(ONAIR, {"playing": True, "owner": owner, "pid": int(pid), "since": self.clock(), "end": None})
+        except OSError:
+            pass
+
+    def off_air(self, owner: str, pid: int) -> None:
+        """The real player has finished (or was cut): the mics' echo tail starts now."""
+        prev = self._read(ONAIR) or {}
+        try:
+            self._write(ONAIR, {"playing": False, "owner": owner, "pid": int(pid),
+                                "since": prev.get("since") if prev.get("pid") == pid else None, "end": self.clock()})
+        except OSError:
+            pass
+
+    @contextlib.contextmanager
+    def airing(self, owner: str, pid: int) -> Iterator[None]:
+        self.on_air(owner, pid)
+        try:
+            yield
+        finally:
+            self.off_air(owner, pid)
+
     def set_gate(self, open_: bool, why: str, current: Optional[str]) -> None:
         """The listener's pause signal. open_since survives rewrites while it stays open."""
         now = self.clock()
@@ -398,7 +460,11 @@ def afplay_main(args: list[str]) -> int:
         if cut.is_set():
             return 0
         child["p"] = subprocess.Popen([REAL_AFPLAY, *argv], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        rc = child["p"].wait()
+        if kind != "speech":                    # a record beep never makes the mics deaf (Hermes records right after it)
+            rc = child["p"].wait()
+            return 0 if cut.is_set() else rc
+        with station.airing(owner, child["p"].pid):
+            rc = child["p"].wait()
         return 0 if cut.is_set() else rc
 
     rc = 0
@@ -422,7 +488,8 @@ def main(argv: list[str]) -> int:
     if argv[:1] == ["status"]:
         st = Station()
         print(json.dumps({"line": [{k: v for k, v in t.items() if k != "_file"} for t in st.line()],
-                          "floor": st.floor(), "last": st.last(), "gate": st.gate()}, indent=1))
+                          "floor": st.floor(), "last": st.last(), "gate": st.gate(),
+                          "onair": read_onair(st.root), "mic_deaf": mic_deaf(root=st.root)}, indent=1))
         return 0
     if argv[:1] == ["warm"]:
         warm_names()

@@ -189,6 +189,7 @@ class Listener:
         self._rearm_next = 0.0          # next look at the four windows for an end phrase to undo
         self._pane_cache: dict = {}     # profile -> pane id, refreshed every 30 s
         self._pane_cache_until = 0.0
+        self._windows_seen: tuple = (-1e9, ())   # (when, profiles whose window's own mic was open) _poll_windows
         self._in_conversation = False   # a reply was spoken and the open line has not lapsed yet
         self.speaking = False
         self.quiet_until = 0.0          # deaf until then (echo tail after any speech)
@@ -229,7 +230,22 @@ class Listener:
         if self.foreign.playing():
             self.quiet_until = max(self.quiet_until, now + S.ECHO_TAIL_SEC)
             return True
+        if self._voice_on_air():                 # any voice in the shared line is playing (or just ended)
+            return True
         return now < self.quiet_until
+
+    @staticmethod
+    def _voice_on_air() -> bool:
+        """speechq's on-air marker (the same rule the Hermes windows' own mics follow). Never raises.
+        Our own lines are left out: speak() already keeps us deaf for them (self.speaking + quiet_until, on
+        our own clock); the marker is for the other mics."""
+        try:
+            m = speechq.read_onair()
+            if not m or m.get("owner") == speechq.LISTENER:
+                return False
+            return speechq.mic_deaf(tail=S.ECHO_TAIL_SEC, marker=m)
+        except Exception:
+            return False
 
     # -- the speech line (speechq.py): the pause signal and our own place in the line ------------
     _LISTENING = ("recording", "transcribing")   # a handed window's own mic is open: no reply on top of it
@@ -250,6 +266,9 @@ class Listener:
             return False, "Peter is talking", current
         if self.handed and self._hand_state in self._LISTENING:
             return False, f"{self.brain.name(target)} is listening", current
+        busy = self._windows_listening()
+        if busy:                                      # a window Peter talks to by himself (not handed) records too
+            return False, " and ".join(str(S.HERMES_DISPLAY_NAMES.get(p) or p) for p in busy) + " is listening", current
         if not self.handed and self.awake() and not self._thinking:
             return False, "waiting for Peter", current
         return True, "", current
@@ -262,6 +281,57 @@ class Listener:
             st.set_gate(*self._gate_now())
         except Exception as exc:                       # a full disk never stops the mic
             log(f"gate not written: {exc}")
+
+    # -- every Hermes window's own mic (2027-01-01): a reply never plays into a window that records -------
+    # Peter went on talking in Kylie's window after the listener had handed back; her mic recorded while the
+    # gate was open, and another session's spoken report became his turn. So the gate now closes while ANY
+    # Hermes window's voice bar shows recording / transcribing, handed or not. One look at every window about
+    # once a second (WINDOW_MIC_POLL_SEC, its own thread: herdr reads take milliseconds, a hung one up to 5 s).
+    # A failed read counts as not recording, and a look older than WINDOW_MIC_STALE_SEC is not believed, so a
+    # herdr hiccup can never keep the gate closed (speechq also stops waiting after PAUSE_WAIT_MAX_SEC).
+    def _window_panes(self) -> dict:
+        """profile -> pane id of every open Hermes window (looked up again every 30 s)."""
+        now = self.clock()
+        if now >= self._pane_cache_until:
+            self._pane_cache = {p: self.panes.find(p) for p in S.HERMES_DISPLAY_NAMES}
+            self._pane_cache_until = now + 30
+        return self._pane_cache
+
+    def _window_state(self, pane: str) -> str:
+        quick = getattr(self.panes, "quick_state", None)    # one read, no "off" double-check (panes.quick_state)
+        return quick(pane) if quick else self.panes.state(pane)
+
+    def _poll_windows(self) -> tuple:
+        """One look at every Hermes window: the profiles whose own mic is open (recording or transcribing)."""
+        busy = []
+        for profile, pane in list(self._window_panes().items()):
+            if not pane:
+                continue
+            try:
+                st = self._window_state(pane)
+            except Exception:                          # noqa: BLE001  unreadable = not recording
+                continue
+            if st in self._LISTENING:
+                busy.append(profile)
+        before = self._windows_seen[1]
+        self._windows_seen = (self.clock(), tuple(busy))
+        if tuple(busy) != before:
+            self._publish_gate()                       # at once, not at the next tick
+        return tuple(busy)
+
+    def _windows_listening(self) -> tuple:
+        at, busy = self._windows_seen
+        return busy if self.clock() - at < S.WINDOW_MIC_STALE_SEC else ()
+
+    def _watch_windows(self) -> None:
+        while not self._quit.wait(S.WINDOW_MIC_POLL_SEC):
+            if not S.PANE_MODE:
+                continue
+            try:
+                self._poll_windows()
+            except Exception as exc:                   # noqa: BLE001  never wedges the gate shut
+                self._windows_seen = (self.clock(), ())
+                log(f"window mic watch failed: {exc}")
 
     @contextlib.contextmanager
     def _on_air(self):
@@ -277,6 +347,21 @@ class Listener:
                     raise
                 except Exception as exc:
                     log(f"speech line skipped: {exc}")
+            yield
+
+    @contextlib.contextmanager
+    def _airing(self):
+        """Our own line is playing: the on-air marker says so, so the Hermes windows' mics are deaf for it too.
+        The player's own process when it has one (tts.Player), else ours. Any trouble -> just speak."""
+        st = self._station()
+        proc = getattr(self.player, "_proc", None)
+        pid = getattr(proc, "pid", None) or os.getpid()
+        with contextlib.ExitStack() as stack:
+            if st is not None:
+                try:
+                    stack.enter_context(st.airing(speechq.LISTENER, pid))
+                except Exception as exc:
+                    log(f"on-air marker not written: {exc}")
             yield
 
     # -- state ------------------------------------------------------------------------------------
@@ -331,7 +416,8 @@ class Listener:
                 self.status.set_state("speaking")
                 try:
                     self.player.play(path)
-                    self.player.wait()
+                    with self._airing():
+                        self.player.wait()
                     tail_end = self.clock() + S.ECHO_TAIL_SEC
                     self.quiet_until = max(self.quiet_until, tail_end)
                     while self.clock() < tail_end and not self._quit.is_set():   # the light stays "speaking" while deaf
@@ -1046,7 +1132,7 @@ class Listener:
             if not self.handed and self.status.state in ("asleep", "listening", "muted"):
                 self._maybe_end_conversation()
                 self.settle()                     # the follow-up window ran out, or M was pressed
-            reason = ("speaking" if self.speaking else "other speech" if self.foreign.playing()
+            reason = ("speaking" if self.speaking else "other speech" if self.foreign.playing() or self._voice_on_air()
                       else "echo tail" if self.clock() < self.quiet_until else "")
             self.status.update(level=int(getattr(self.mic, "level", 0)), muted=service.is_muted(), deaf=reason)
             self._publish_gate()                  # every 0.5 s: older than speechq.GATE_STALE_SEC = no listener
@@ -1088,6 +1174,7 @@ class Listener:
 
     def run(self) -> None:
         threading.Thread(target=self._ticker, daemon=True, name="ticker").start()
+        threading.Thread(target=self._watch_windows, daemon=True, name="window-mics").start()
         while not self._take_window_lock():           # the Voice Desk window has the mic; wait for it
             self.status.update(note="the Voice Desk window is open; waiting for it to close")
             self.status.set_state("standby")
