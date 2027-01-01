@@ -249,8 +249,8 @@ class RepoCopy(unittest.TestCase):
     def test_the_real_repo_copy_is_complete_and_carries_no_real_chat_number(self):
         import re
         patches = HP.load_manifest(HP.Locations(self.w.root, HP.REPO_PATCHES, self.w.home))
-        self.assertEqual(len(patches), 11)
-        for must in ("voice-rearm-after-stop", "terminal-voice-switch", "voice-mic-recovery"):
+        self.assertEqual(len(patches), 12)
+        for must in ("voice-rearm-after-stop", "terminal-voice-switch", "voice-mic-recovery", "worker-slow-owner"):
             self.assertIn(must, [p.id for p in patches])
         for p in patches:
             text = (HP.REPO_PATCHES / p.diff).read_text(encoding="utf-8")
@@ -265,7 +265,7 @@ class RepoCopy(unittest.TestCase):
         r = subprocess.run([sys.executable, str(root / "hermes_patches.py"), "check"], capture_output=True, text=True,
                            env=env)
         self.assertIn("this repository's copy", r.stdout)
-        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)          # the fake Hermes has none of the 11
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)          # the fake Hermes has none of the 12
         self.assertEqual(list(self.backups.iterdir()), [])              # check writes nothing
 
 
